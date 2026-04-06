@@ -1,0 +1,324 @@
+from PyQt6.QtWidgets import (
+    QDialog, QTabWidget, QVBoxLayout, QHBoxLayout, QWidget,
+    QLineEdit, QListWidget, QPushButton, QLabel, QPlainTextEdit,
+    QMenu, QInputDialog, QSplitter, QAbstractItemView,
+)
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer
+
+
+class SettingsDialog(QDialog):
+    settings_changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setModal(True)
+        self.resize(700, 500)
+
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+
+        self._build_gemini_tab()
+        self._build_hf_tab()
+        self._build_gemini_prompts_tab()
+        self._build_hf_prompts_tab()
+
+        btn_layout = QHBoxLayout()
+        btn_layout.addStretch()
+        ok_btn = QPushButton("OK")
+        ok_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(ok_btn)
+        btn_layout.addWidget(cancel_btn)
+        layout.addLayout(btn_layout)
+
+    # -- Tab 1: Gemini Settings --
+    def _build_gemini_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        layout.addWidget(QLabel("API Key:"))
+        self.gemini_api_key_edit = QLineEdit()
+        self.gemini_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self.gemini_api_key_edit)
+
+        layout.addWidget(QLabel("Models:"))
+        self.gemini_model_list = QListWidget()
+        layout.addWidget(self.gemini_model_list)
+
+        row = QHBoxLayout()
+        self.gemini_model_entry = QLineEdit()
+        self.gemini_model_entry.setPlaceholderText("Model name...")
+        row.addWidget(self.gemini_model_entry)
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(self._add_gemini_model)
+        row.addWidget(add_btn)
+        remove_btn = QPushButton("Remove")
+        remove_btn.clicked.connect(self._remove_gemini_model)
+        row.addWidget(remove_btn)
+        layout.addLayout(row)
+
+        self.tabs.addTab(tab, "Gemini Settings")
+
+    def _add_gemini_model(self):
+        name = self.gemini_model_entry.text().strip()
+        if name:
+            self.gemini_model_list.addItem(name)
+            self.gemini_model_entry.clear()
+
+    def _remove_gemini_model(self):
+        row = self.gemini_model_list.currentRow()
+        if row >= 0:
+            self.gemini_model_list.takeItem(row)
+
+    # -- Tab 2: HuggingFace Settings --
+    def _build_hf_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        layout.addWidget(QLabel("API Key:"))
+        self.hf_api_key_entry = QLineEdit()
+        self.hf_api_key_entry.setEchoMode(QLineEdit.EchoMode.Password)
+        self.hf_api_key_entry.setPlaceholderText("hf_...")
+        layout.addWidget(self.hf_api_key_entry)
+
+        layout.addSpacing(16)
+        layout.addWidget(QLabel("Models:"))
+        self.hf_model_list = QListWidget()
+        layout.addWidget(self.hf_model_list)
+
+        row = QHBoxLayout()
+        self.hf_model_entry = QLineEdit()
+        self.hf_model_entry.setPlaceholderText("Model name...")
+        row.addWidget(self.hf_model_entry)
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(self._add_hf_model)
+        row.addWidget(add_btn)
+        remove_btn = QPushButton("Remove")
+        remove_btn.clicked.connect(self._remove_hf_model)
+        row.addWidget(remove_btn)
+        layout.addLayout(row)
+
+        self.tabs.addTab(tab, "HuggingFace Settings")
+
+    def _add_hf_model(self):
+        name = self.hf_model_entry.text().strip()
+        if name:
+            self.hf_model_list.addItem(name)
+            self.hf_model_entry.clear()
+
+    def _remove_hf_model(self):
+        row = self.hf_model_list.currentRow()
+        if row >= 0:
+            self.hf_model_list.takeItem(row)
+
+    # -- Tab 3: Gemini Prompts --
+    def _build_gemini_prompts_tab(self):
+        tab = QWidget()
+        layout = QHBoxLayout(tab)
+
+        left = QVBoxLayout()
+        self.gemini_prompt_list = QListWidget()
+        self.gemini_prompt_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.gemini_prompt_list.customContextMenuRequested.connect(self._gemini_prompt_context_menu)
+        self.gemini_prompt_list.currentRowChanged.connect(self._on_gemini_prompt_selected)
+        left.addWidget(self.gemini_prompt_list)
+
+        btn_row = QHBoxLayout()
+        add_btn = QPushButton("+")
+        add_btn.clicked.connect(self._add_gemini_prompt)
+        btn_row.addWidget(add_btn)
+        del_btn = QPushButton("-")
+        del_btn.clicked.connect(self._delete_gemini_prompt)
+        btn_row.addWidget(del_btn)
+        left.addLayout(btn_row)
+        layout.addLayout(left, 1)
+
+        self.gemini_prompt_editor = QPlainTextEdit()
+        self._gemini_prompt_debounce = QTimer()
+        self._gemini_prompt_debounce.setSingleShot(True)
+        self._gemini_prompt_debounce.setInterval(500)
+        self._gemini_prompt_debounce.timeout.connect(self._save_gemini_prompt_content)
+        self.gemini_prompt_editor.textChanged.connect(self._gemini_prompt_debounce.start)
+        layout.addWidget(self.gemini_prompt_editor, 2)
+
+        self._gemini_prompts_data: dict[str, str] = {}
+        self.tabs.addTab(tab, "Gemini Prompts")
+
+    def _on_gemini_prompt_selected(self, row):
+        if row < 0:
+            return
+        name = self.gemini_prompt_list.item(row).text()
+        self.gemini_prompt_editor.blockSignals(True)
+        self.gemini_prompt_editor.setPlainText(self._gemini_prompts_data.get(name, ""))
+        self.gemini_prompt_editor.blockSignals(False)
+
+    def _save_gemini_prompt_content(self):
+        item = self.gemini_prompt_list.currentItem()
+        if item:
+            self._gemini_prompts_data[item.text()] = self.gemini_prompt_editor.toPlainText()
+
+    def _add_gemini_prompt(self):
+        name, ok = QInputDialog.getText(self, "New Prompt", "Prompt name:")
+        if ok and name.strip():
+            name = name.strip()
+            self._gemini_prompts_data[name] = ""
+            self.gemini_prompt_list.addItem(name)
+            self.gemini_prompt_list.setCurrentRow(self.gemini_prompt_list.count() - 1)
+
+    def _delete_gemini_prompt(self):
+        row = self.gemini_prompt_list.currentRow()
+        if row >= 0:
+            name = self.gemini_prompt_list.item(row).text()
+            self._gemini_prompts_data.pop(name, None)
+            self.gemini_prompt_list.takeItem(row)
+
+    def _gemini_prompt_context_menu(self, pos):
+        item = self.gemini_prompt_list.itemAt(pos)
+        if not item:
+            return
+        menu = QMenu(self)
+        rename_action = menu.addAction("Rename")
+        delete_action = menu.addAction("Delete")
+        action = menu.exec(self.gemini_prompt_list.mapToGlobal(pos))
+        if action == rename_action:
+            old_name = item.text()
+            new_name, ok = QInputDialog.getText(self, "Rename Prompt", "New name:", text=old_name)
+            if ok and new_name.strip() and new_name.strip() != old_name:
+                new_name = new_name.strip()
+                content = self._gemini_prompts_data.pop(old_name, "")
+                self._gemini_prompts_data[new_name] = content
+                item.setText(new_name)
+        elif action == delete_action:
+            self._delete_gemini_prompt()
+
+    # -- Tab 4: HuggingFace Prompts --
+    def _build_hf_prompts_tab(self):
+        tab = QWidget()
+        layout = QHBoxLayout(tab)
+
+        left = QVBoxLayout()
+        self.hf_prompt_list = QListWidget()
+        self.hf_prompt_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.hf_prompt_list.customContextMenuRequested.connect(self._hf_prompt_context_menu)
+        self.hf_prompt_list.currentRowChanged.connect(self._on_hf_prompt_selected)
+        left.addWidget(self.hf_prompt_list)
+
+        btn_row = QHBoxLayout()
+        add_btn = QPushButton("+")
+        add_btn.clicked.connect(self._add_hf_prompt)
+        btn_row.addWidget(add_btn)
+        del_btn = QPushButton("-")
+        del_btn.clicked.connect(self._delete_hf_prompt)
+        btn_row.addWidget(del_btn)
+        left.addLayout(btn_row)
+        layout.addLayout(left, 1)
+
+        self.hf_prompt_editor = QPlainTextEdit()
+        self._hf_prompt_debounce = QTimer()
+        self._hf_prompt_debounce.setSingleShot(True)
+        self._hf_prompt_debounce.setInterval(500)
+        self._hf_prompt_debounce.timeout.connect(self._save_hf_prompt_content)
+        self.hf_prompt_editor.textChanged.connect(self._hf_prompt_debounce.start)
+        layout.addWidget(self.hf_prompt_editor, 2)
+
+        self._hf_prompts_data: dict[str, str] = {}
+        self.tabs.addTab(tab, "HuggingFace Prompts")
+
+    def _on_hf_prompt_selected(self, row):
+        if row < 0:
+            return
+        name = self.hf_prompt_list.item(row).text()
+        self.hf_prompt_editor.blockSignals(True)
+        self.hf_prompt_editor.setPlainText(self._hf_prompts_data.get(name, ""))
+        self.hf_prompt_editor.blockSignals(False)
+
+    def _save_hf_prompt_content(self):
+        item = self.hf_prompt_list.currentItem()
+        if item:
+            self._hf_prompts_data[item.text()] = self.hf_prompt_editor.toPlainText()
+
+    def _add_hf_prompt(self):
+        name, ok = QInputDialog.getText(self, "New Prompt", "Prompt name:")
+        if ok and name.strip():
+            name = name.strip()
+            self._hf_prompts_data[name] = ""
+            self.hf_prompt_list.addItem(name)
+            self.hf_prompt_list.setCurrentRow(self.hf_prompt_list.count() - 1)
+
+    def _delete_hf_prompt(self):
+        row = self.hf_prompt_list.currentRow()
+        if row >= 0:
+            name = self.hf_prompt_list.item(row).text()
+            self._hf_prompts_data.pop(name, None)
+            self.hf_prompt_list.takeItem(row)
+
+    def _hf_prompt_context_menu(self, pos):
+        item = self.hf_prompt_list.itemAt(pos)
+        if not item:
+            return
+        menu = QMenu(self)
+        rename_action = menu.addAction("Rename")
+        delete_action = menu.addAction("Delete")
+        action = menu.exec(self.hf_prompt_list.mapToGlobal(pos))
+        if action == rename_action:
+            old_name = item.text()
+            new_name, ok = QInputDialog.getText(self, "Rename Prompt", "New name:", text=old_name)
+            if ok and new_name.strip() and new_name.strip() != old_name:
+                new_name = new_name.strip()
+                content = self._hf_prompts_data.pop(old_name, "")
+                self._hf_prompts_data[new_name] = content
+                item.setText(new_name)
+        elif action == delete_action:
+            self._delete_hf_prompt()
+
+    # -- Public API --
+    def set_settings(self, settings_dict: dict):
+        self.gemini_api_key_edit.setText(settings_dict.get("gemini_api_key", ""))
+
+        self.gemini_model_list.clear()
+        for m in settings_dict.get("gemini_models", []):
+            self.gemini_model_list.addItem(m)
+
+        self.hf_model_list.clear()
+        for m in settings_dict.get("hf_models", []):
+            self.hf_model_list.addItem(m)
+
+        self.hf_api_key_entry.setText(settings_dict.get("hf_api_key", ""))
+
+        self._gemini_prompts_data = dict(settings_dict.get("gemini_prompts", {}))
+        self.gemini_prompt_list.clear()
+        for name in self._gemini_prompts_data:
+            self.gemini_prompt_list.addItem(name)
+        if self.gemini_prompt_list.count() > 0:
+            self.gemini_prompt_list.setCurrentRow(0)
+
+        self._hf_prompts_data = dict(settings_dict.get("hf_prompts", {}))
+        self.hf_prompt_list.clear()
+        for name in self._hf_prompts_data:
+            self.hf_prompt_list.addItem(name)
+        if self.hf_prompt_list.count() > 0:
+            self.hf_prompt_list.setCurrentRow(0)
+
+    def get_settings(self) -> dict:
+        self._save_gemini_prompt_content()
+        self._save_hf_prompt_content()
+
+        gemini_models = [
+            self.gemini_model_list.item(i).text()
+            for i in range(self.gemini_model_list.count())
+        ]
+        hf_models = [
+            self.hf_model_list.item(i).text()
+            for i in range(self.hf_model_list.count())
+        ]
+        return {
+            "gemini_api_key": self.gemini_api_key_edit.text(),
+            "gemini_models": gemini_models,
+            "hf_models": hf_models,
+            "hf_api_key": self.hf_api_key_entry.text(),
+            "gemini_prompts": dict(self._gemini_prompts_data),
+            "hf_prompts": dict(self._hf_prompts_data),
+        }

@@ -1,0 +1,32 @@
+# Project-specific
+configs/
+data/
+docs/plans/
+jobs/
+notebooks/
+tokens/
+CLAUDE.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Environment
+.env
+*.env
+.venv/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# HuggingFace upload cache
+.cache/

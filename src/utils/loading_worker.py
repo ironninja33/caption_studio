@@ -1,0 +1,58 @@
+from pathlib import Path
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+from src.models.caption_item import CaptionItem
+from src.utils.config import IMAGE_EXTENSIONS
+
+
+class DirectoryLoadWorker(QThread):
+    progress = pyqtSignal(int, int)  # current_subdir_index, total_subdirs
+    load_complete = pyqtSignal(dict)  # {subdir_name: list[CaptionItem]}
+
+    def __init__(self, paths: list[tuple[str, Path]]):
+        super().__init__()
+        self.paths = paths
+
+    def run(self):
+        result = {}
+        total = len(self.paths)
+        for i, (name, path) in enumerate(self.paths):
+            items = []
+            if path.is_dir():
+                for f in sorted(path.iterdir()):
+                    if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS:
+                        items.append(CaptionItem(f, name))
+            result[name] = items
+            self.progress.emit(i + 1, total)
+        self.load_complete.emit(result)
+
+
+class SearchWorker(QThread):
+    search_complete = pyqtSignal(list, str, object)  # results, pattern, restrict_flag
+
+    def __init__(self, all_items: list[CaptionItem], pattern: str,
+                 restrict_to_subdirectory: bool, active_subdirectory: str | None,
+                 items_in_subdirectory: list[CaptionItem] | None):
+        super().__init__()
+        self.all_items = all_items
+        self.pattern = pattern
+        self.restrict = restrict_to_subdirectory
+        self.active_subdirectory = active_subdirectory
+        self.items_in_subdirectory = items_in_subdirectory
+
+    def run(self):
+        import re
+        try:
+            regex = re.compile(self.pattern, re.IGNORECASE)
+        except re.error:
+            self.search_complete.emit([], self.pattern, self.restrict)
+            return
+
+        if self.restrict and self.items_in_subdirectory is not None:
+            pool = self.items_in_subdirectory
+        else:
+            pool = self.all_items
+
+        results = [item for item in pool if regex.search(item.raw_text)]
+        self.search_complete.emit(results, self.pattern, self.restrict)

@@ -1,0 +1,17 @@
+# Qt GUI
+PyQt6>=6.7
+
+# Google Gemini API
+google-genai>=1.50
+
+# HuggingFace model inference + dataset upload
+transformers>=4.51
+huggingface-hub>=0.31
+torch>=2.0
+accelerate>=0.30
+sentencepiece>=0.2
+Pillow>=10.0
+
+# Utilities
+tqdm>=4.60
+numpy>=2.0
