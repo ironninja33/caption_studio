@@ -14,7 +14,8 @@ class SettingsController:
         dialog.set_settings({
             "gemini_api_key": self.settings.gemini_api_key,
             "gemini_models": list(self.settings.gemini_models),
-            "hf_models": list(self.settings.hf_models),
+            "hf_caption_models": list(self.settings.hf_caption_models),
+            "hf_tag_models": list(self.settings.hf_tag_models),
             "hf_api_key": self.settings.hf_api_key,
             "gemini_prompts": {p["name"]: p["content"] for p in self.settings.list_gemini_prompts()},
             "hf_prompts": {p["name"]: p["content"] for p in self.settings.list_huggingface_prompts()},
@@ -25,7 +26,8 @@ class SettingsController:
             new = dialog.get_settings()
             self.settings.gemini_api_key = new["gemini_api_key"]
             self.settings.gemini_models = new["gemini_models"]
-            self.settings.hf_models = new["hf_models"]
+            self.settings.hf_caption_models = new["hf_caption_models"]
+            self.settings.hf_tag_models = new["hf_tag_models"]
             self.settings.hf_api_key = new["hf_api_key"]
 
             # Handle prompt changes - save all prompts from dialog

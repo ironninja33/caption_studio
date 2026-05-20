@@ -1,11 +1,32 @@
 import re
 from pathlib import Path
 
+from PyQt6.QtCore import QObject, QCoreApplication, pyqtSignal
+
 _TAG_PREFIX = re.compile(r'^([a-z0-9][a-z0-9, ]*[a-z0-9]),\s+')
 
 
-class CaptionItem:
+class CaptionItem(QObject):
+    """A single image + its parsed tag/caption text.
+
+    Mutations go through the setters / mutator methods, which rewrite the
+    on-disk `.txt` and emit `changed`. The signal lets a DB-sync layer (added
+    in a later phase) observe writes without every controller having to
+    cooperate.
+    """
+
+    changed = pyqtSignal()
+
     def __init__(self, image_path: Path, subdirectory: str):
+        super().__init__()
+        # CaptionItems are routinely constructed on a worker thread (see
+        # DirectoryLoadWorker). Move them to the application thread immediately
+        # so that signal emissions don't get queued to a worker thread that has
+        # already exited.
+        app = QCoreApplication.instance()
+        if app is not None and self.thread() is not app.thread():
+            self.moveToThread(app.thread())
+
         self.image_path = image_path
         self.subdirectory = subdirectory
         self._tags: list[str] = []
@@ -108,3 +129,4 @@ class CaptionItem:
             parts.append(self._caption)
         text = ", ".join(parts)
         self.caption_path.write_text(text, encoding="utf-8")
+        self.changed.emit()

@@ -10,7 +10,7 @@ from src.models.tag_vocabulary import TagVocabulary
 from src.models.directory_model import DirectoryModel
 from src.views.manual.manual_view import ManualCaptionerView
 from src.services.gemini_service import GeminiService
-from src.services.huggingface_service import HuggingFaceService
+from src.services.hf_captioner_service import HuggingFaceCaptionerService
 from src.utils.workers import (
     GeminiCaptionWorker,
     HuggingFaceCaptionWorker,
@@ -43,7 +43,7 @@ class ManualCaptionerController:
 
         # Services (Gemini is lazily initialized when API key is available)
         self._gemini_service: GeminiService | None = None
-        self._hf_service = HuggingFaceService()
+        self._hf_service = HuggingFaceCaptionerService()
 
         self._connect_signals()
         self._refresh_model_dropdowns()
@@ -113,7 +113,7 @@ class ManualCaptionerController:
 
     def _refresh_model_dropdowns(self):
         self.view.model_pane.set_gemini_models(self.settings.gemini_models)
-        self.view.model_pane.set_hf_models(self.settings.hf_models)
+        self.view.model_pane.set_hf_models(self.settings.hf_caption_models)
         gemini_prompts = [p["name"] for p in self.settings.list_gemini_prompts()]
         hf_prompts = [p["name"] for p in self.settings.list_huggingface_prompts()]
         self.view.model_pane.set_gemini_prompts(gemini_prompts)

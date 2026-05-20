@@ -1,27 +1,21 @@
 import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from src.services.hf_base import HuggingFaceModelService
 
 
-class HuggingFaceService(QObject):
-    model_loaded = pyqtSignal(str)
-    model_unloaded = pyqtSignal()
-    load_error = pyqtSignal(str)
+class HuggingFaceCaptionerService(HuggingFaceModelService):
+    """LLaVA-style HF captioner. Single-image inference."""
 
     def __init__(self):
         super().__init__()
         self._model = None
         self._processor = None
-        self._current_model_name: str | None = None
         self._device = "cuda"
         self._lock = threading.Lock()
 
     def is_loaded(self) -> bool:
         return self._model is not None
-
-    def get_loaded_model_name(self) -> str | None:
-        return self._current_model_name
 
     def load_model(self, model_name: str):
         """Loads model. Call from worker thread - this blocks for 30-60s."""

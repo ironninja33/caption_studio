@@ -85,34 +85,62 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.hf_api_key_entry)
 
         layout.addSpacing(16)
-        layout.addWidget(QLabel("Models:"))
-        self.hf_model_list = QListWidget()
-        layout.addWidget(self.hf_model_list)
+        layout.addWidget(QLabel("Caption Models:"))
+        self.hf_caption_model_list = QListWidget()
+        layout.addWidget(self.hf_caption_model_list)
 
-        row = QHBoxLayout()
-        self.hf_model_entry = QLineEdit()
-        self.hf_model_entry.setPlaceholderText("Model name...")
-        row.addWidget(self.hf_model_entry)
-        add_btn = QPushButton("Add")
-        add_btn.clicked.connect(self._add_hf_model)
-        row.addWidget(add_btn)
-        remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(self._remove_hf_model)
-        row.addWidget(remove_btn)
-        layout.addLayout(row)
+        cap_row = QHBoxLayout()
+        self.hf_caption_model_entry = QLineEdit()
+        self.hf_caption_model_entry.setPlaceholderText("Model name...")
+        cap_row.addWidget(self.hf_caption_model_entry)
+        add_cap_btn = QPushButton("Add")
+        add_cap_btn.clicked.connect(self._add_hf_caption_model)
+        cap_row.addWidget(add_cap_btn)
+        remove_cap_btn = QPushButton("Remove")
+        remove_cap_btn.clicked.connect(self._remove_hf_caption_model)
+        cap_row.addWidget(remove_cap_btn)
+        layout.addLayout(cap_row)
+
+        layout.addSpacing(16)
+        layout.addWidget(QLabel("Tag Models:"))
+        self.hf_tag_model_list = QListWidget()
+        layout.addWidget(self.hf_tag_model_list)
+
+        tag_row = QHBoxLayout()
+        self.hf_tag_model_entry = QLineEdit()
+        self.hf_tag_model_entry.setPlaceholderText("Model name...")
+        tag_row.addWidget(self.hf_tag_model_entry)
+        add_tag_btn = QPushButton("Add")
+        add_tag_btn.clicked.connect(self._add_hf_tag_model)
+        tag_row.addWidget(add_tag_btn)
+        remove_tag_btn = QPushButton("Remove")
+        remove_tag_btn.clicked.connect(self._remove_hf_tag_model)
+        tag_row.addWidget(remove_tag_btn)
+        layout.addLayout(tag_row)
 
         self.tabs.addTab(tab, "HuggingFace Settings")
 
-    def _add_hf_model(self):
-        name = self.hf_model_entry.text().strip()
+    def _add_hf_caption_model(self):
+        name = self.hf_caption_model_entry.text().strip()
         if name:
-            self.hf_model_list.addItem(name)
-            self.hf_model_entry.clear()
+            self.hf_caption_model_list.addItem(name)
+            self.hf_caption_model_entry.clear()
 
-    def _remove_hf_model(self):
-        row = self.hf_model_list.currentRow()
+    def _remove_hf_caption_model(self):
+        row = self.hf_caption_model_list.currentRow()
         if row >= 0:
-            self.hf_model_list.takeItem(row)
+            self.hf_caption_model_list.takeItem(row)
+
+    def _add_hf_tag_model(self):
+        name = self.hf_tag_model_entry.text().strip()
+        if name:
+            self.hf_tag_model_list.addItem(name)
+            self.hf_tag_model_entry.clear()
+
+    def _remove_hf_tag_model(self):
+        row = self.hf_tag_model_list.currentRow()
+        if row >= 0:
+            self.hf_tag_model_list.takeItem(row)
 
     # -- Tab 3: Gemini Prompts --
     def _build_gemini_prompts_tab(self):
@@ -282,9 +310,13 @@ class SettingsDialog(QDialog):
         for m in settings_dict.get("gemini_models", []):
             self.gemini_model_list.addItem(m)
 
-        self.hf_model_list.clear()
-        for m in settings_dict.get("hf_models", []):
-            self.hf_model_list.addItem(m)
+        self.hf_caption_model_list.clear()
+        for m in settings_dict.get("hf_caption_models", []):
+            self.hf_caption_model_list.addItem(m)
+
+        self.hf_tag_model_list.clear()
+        for m in settings_dict.get("hf_tag_models", []):
+            self.hf_tag_model_list.addItem(m)
 
         self.hf_api_key_entry.setText(settings_dict.get("hf_api_key", ""))
 
@@ -310,14 +342,19 @@ class SettingsDialog(QDialog):
             self.gemini_model_list.item(i).text()
             for i in range(self.gemini_model_list.count())
         ]
-        hf_models = [
-            self.hf_model_list.item(i).text()
-            for i in range(self.hf_model_list.count())
+        hf_caption_models = [
+            self.hf_caption_model_list.item(i).text()
+            for i in range(self.hf_caption_model_list.count())
+        ]
+        hf_tag_models = [
+            self.hf_tag_model_list.item(i).text()
+            for i in range(self.hf_tag_model_list.count())
         ]
         return {
             "gemini_api_key": self.gemini_api_key_edit.text(),
             "gemini_models": gemini_models,
-            "hf_models": hf_models,
+            "hf_caption_models": hf_caption_models,
+            "hf_tag_models": hf_tag_models,
             "hf_api_key": self.hf_api_key_entry.text(),
             "gemini_prompts": dict(self._gemini_prompts_data),
             "hf_prompts": dict(self._hf_prompts_data),

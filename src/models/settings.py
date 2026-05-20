@@ -17,9 +17,16 @@ class AppSettings:
             "gemini-3-flash-preview",
             "gemini-2.5-pro",
         ],
-        "hf_models": [
+        "hf_caption_models": [
             "fancyfeast/llama-joycaption-beta-one-hf-llava",
         ],
+        "hf_tag_models": [
+            "SmilingWolf/wd-eva02-large-tagger-v3",
+            "pixai-labs/pixai-tagger-v0.9",
+        ],
+        "tagger_batch_size": 4,
+        "harmonize_autotags": True,
+        "hide_unmatched_autotags": False,
         "last_root_directory": None,
         "last_output_directory": None,
         "last_bulk_model": None,
@@ -53,9 +60,19 @@ class AppSettings:
         else:
             self._data = {}
 
+        self._migrate()
+
         for key, default in self.DEFAULTS.items():
             if key not in self._data:
                 self._data[key] = default
+
+    def _migrate(self):
+        """Apply one-time, idempotent migrations to the loaded settings dict."""
+        # hf_models -> hf_caption_models. The legacy field only ever held caption
+        # models, so the rename is a safe value copy.
+        if "hf_models" in self._data and "hf_caption_models" not in self._data:
+            self._data["hf_caption_models"] = self._data["hf_models"]
+        self._data.pop("hf_models", None)
 
     def save(self):
         self.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -79,12 +96,44 @@ class AppSettings:
         self._data["gemini_models"] = value
 
     @property
-    def hf_models(self) -> list[str]:
-        return self._data.get("hf_models", list(self.DEFAULTS["hf_models"]))
+    def hf_caption_models(self) -> list[str]:
+        return self._data.get("hf_caption_models", list(self.DEFAULTS["hf_caption_models"]))
 
-    @hf_models.setter
-    def hf_models(self, value: list[str]):
-        self._data["hf_models"] = value
+    @hf_caption_models.setter
+    def hf_caption_models(self, value: list[str]):
+        self._data["hf_caption_models"] = value
+
+    @property
+    def hf_tag_models(self) -> list[str]:
+        return self._data.get("hf_tag_models", list(self.DEFAULTS["hf_tag_models"]))
+
+    @hf_tag_models.setter
+    def hf_tag_models(self, value: list[str]):
+        self._data["hf_tag_models"] = value
+
+    @property
+    def tagger_batch_size(self) -> int:
+        return self._data.get("tagger_batch_size", self.DEFAULTS["tagger_batch_size"])
+
+    @tagger_batch_size.setter
+    def tagger_batch_size(self, value: int):
+        self._data["tagger_batch_size"] = value
+
+    @property
+    def harmonize_autotags(self) -> bool:
+        return self._data.get("harmonize_autotags", self.DEFAULTS["harmonize_autotags"])
+
+    @harmonize_autotags.setter
+    def harmonize_autotags(self, value: bool):
+        self._data["harmonize_autotags"] = value
+
+    @property
+    def hide_unmatched_autotags(self) -> bool:
+        return self._data.get("hide_unmatched_autotags", self.DEFAULTS["hide_unmatched_autotags"])
+
+    @hide_unmatched_autotags.setter
+    def hide_unmatched_autotags(self, value: bool):
+        self._data["hide_unmatched_autotags"] = value
 
     @property
     def last_root_directory(self) -> str | None:
