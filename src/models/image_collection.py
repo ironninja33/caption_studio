@@ -43,6 +43,25 @@ class ImageCollectionModel(QObject):
         self.items_changed.emit()
         return self._displayed_items
 
+    def select_subdirectories(self, names: list[str]) -> list[CaptionItem]:
+        """Multi-subdir selection: union of items from `names`, sorted by
+        filename. Clears `active_subdirectory` because no single subdir is
+        active. Importantly, this updates `_displayed_items` so position-
+        based lookups (`get_item(i)`, `_get_selected_items` in the
+        controller) match what the thumbnail pane is showing.
+        """
+        target = set(names)
+        items = []
+        for subdir, subdir_items in self._all_items.items():
+            if subdir in target:
+                items.extend(subdir_items)
+        items.sort(key=lambda it: it.image_path.name.lower())
+        self._displayed_items = items
+        self._active_subdirectory = None
+        self._active_query = None
+        self.items_changed.emit()
+        return items
+
     def select_single_directory(self, path: Path) -> list[CaptionItem]:
         name = path.name
         self.load_subdirectory(path, name)
@@ -92,6 +111,30 @@ class ImageCollectionModel(QObject):
         for key in self._all_items:
             self._all_items[key] = [i for i in self._all_items[key] if id(i) not in to_remove]
         self._displayed_items = [i for i in self._displayed_items if id(i) not in to_remove]
+        self.items_changed.emit()
+
+    def move_item(self, item: CaptionItem, new_subdir_name: str):
+        """Rebucket `item` to `new_subdir_name` after a disk move. The
+        caller is responsible for updating `item.subdirectory` and
+        `item.image_path` first (the move service does this). If the
+        target bucket does not exist yet (e.g. a brand-new subdir not
+        previously loaded), create it. Idempotent if the item is already
+        in the target bucket."""
+        for key, bucket in self._all_items.items():
+            for i, existing in enumerate(bucket):
+                if existing is item:
+                    if key == new_subdir_name:
+                        return  # already there
+                    bucket.pop(i)
+                    break
+            else:
+                continue
+            break
+        self._all_items.setdefault(new_subdir_name, []).append(item)
+        # If the item was being displayed and its old subdir is no longer
+        # in the displayed scope, drop it from the displayed list. We do
+        # the simplest correct thing: leave _displayed_items alone (the
+        # controller pushes a fresh thumbnail list after the move).
         self.items_changed.emit()
 
     def get_total_image_count(self) -> int:

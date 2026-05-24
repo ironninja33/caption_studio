@@ -95,8 +95,7 @@ class ManualCaptionerView(QWidget):
         self.model_pane = ModelPane()
         self.splitter.addWidget(self.model_pane)
 
-        self.splitter.setSizes([170, 220, 550, 280])
-
+        self.splitter.setSizes([200, 220, 550, 280])
 
     def _on_search(self):
         pattern = self.search_bar.text()

@@ -13,7 +13,10 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setModal(True)
-        self.resize(700, 500)
+        # Tall by default so the Tag Harmonization tab's two sub-tabs
+        # (Mappings + Ignore list) and their tree/table widgets have
+        # room to breathe without immediate scrolling.
+        self.resize(800, 900)
 
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget()
@@ -21,6 +24,7 @@ class SettingsDialog(QDialog):
 
         self._build_gemini_tab()
         self._build_hf_tab()
+        self._build_harmonization_tab()
         self._build_gemini_prompts_tab()
         self._build_hf_prompts_tab()
 
@@ -35,6 +39,8 @@ class SettingsDialog(QDialog):
         layout.addLayout(btn_layout)
 
     # -- Tab 1: Gemini Settings --
+    refresh_gemini_models_requested = pyqtSignal()
+
     def _build_gemini_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -44,34 +50,54 @@ class SettingsDialog(QDialog):
         self.gemini_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         layout.addWidget(self.gemini_api_key_edit)
 
-        layout.addWidget(QLabel("Models:"))
-        self.gemini_model_list = QListWidget()
-        layout.addWidget(self.gemini_model_list)
+        layout.addSpacing(16)
+        refresh_row = QHBoxLayout()
+        self.gemini_refresh_btn = QPushButton("Refresh models now")
+        self.gemini_refresh_btn.clicked.connect(self.refresh_gemini_models_requested.emit)
+        refresh_row.addWidget(self.gemini_refresh_btn)
+        self.gemini_refresh_status = QLabel("")
+        self.gemini_refresh_status.setStyleSheet("color: gray;")
+        refresh_row.addWidget(self.gemini_refresh_status, stretch=1)
+        layout.addLayout(refresh_row)
 
-        row = QHBoxLayout()
-        self.gemini_model_entry = QLineEdit()
-        self.gemini_model_entry.setPlaceholderText("Model name...")
-        row.addWidget(self.gemini_model_entry)
+        layout.addSpacing(16)
+        layout.addWidget(QLabel("Extra models (manually added — for preview / unreleased models):"))
+        self.gemini_extras_list = QListWidget()
+        layout.addWidget(self.gemini_extras_list)
+
+        extras_row = QHBoxLayout()
+        self.gemini_extras_entry = QLineEdit()
+        self.gemini_extras_entry.setPlaceholderText("Model name...")
+        extras_row.addWidget(self.gemini_extras_entry)
         add_btn = QPushButton("Add")
-        add_btn.clicked.connect(self._add_gemini_model)
-        row.addWidget(add_btn)
+        add_btn.clicked.connect(self._add_gemini_extra_model)
+        extras_row.addWidget(add_btn)
         remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(self._remove_gemini_model)
-        row.addWidget(remove_btn)
-        layout.addLayout(row)
+        remove_btn.clicked.connect(self._remove_gemini_extra_model)
+        extras_row.addWidget(remove_btn)
+        layout.addLayout(extras_row)
 
         self.tabs.addTab(tab, "Gemini Settings")
 
-    def _add_gemini_model(self):
-        name = self.gemini_model_entry.text().strip()
-        if name:
-            self.gemini_model_list.addItem(name)
-            self.gemini_model_entry.clear()
+    def set_gemini_refresh_status(self, text: str, kind: str = "info"):
+        self.gemini_refresh_status.setText(text)
+        if kind == "error":
+            self.gemini_refresh_status.setStyleSheet("color: red;")
+        elif kind == "ok":
+            self.gemini_refresh_status.setStyleSheet("color: green;")
+        else:
+            self.gemini_refresh_status.setStyleSheet("color: gray;")
 
-    def _remove_gemini_model(self):
-        row = self.gemini_model_list.currentRow()
+    def _add_gemini_extra_model(self):
+        name = self.gemini_extras_entry.text().strip()
+        if name:
+            self.gemini_extras_list.addItem(name)
+            self.gemini_extras_entry.clear()
+
+    def _remove_gemini_extra_model(self):
+        row = self.gemini_extras_list.currentRow()
         if row >= 0:
-            self.gemini_model_list.takeItem(row)
+            self.gemini_extras_list.takeItem(row)
 
     # -- Tab 2: HuggingFace Settings --
     def _build_hf_tab(self):
@@ -141,6 +167,27 @@ class SettingsDialog(QDialog):
         row = self.hf_tag_model_list.currentRow()
         if row >= 0:
             self.hf_tag_model_list.takeItem(row)
+
+    # -- Tab 3: Tag Harmonization (now a nested QTabWidget with Mappings + Ignore list)
+    def _build_harmonization_tab(self):
+        from src.views.settings_harmonization_tab import HarmonizationTab
+        from src.views.settings_ignore_tab import IgnoreListTab
+
+        container = QWidget()
+        container_layout = QVBoxLayout(container)
+        container_layout.setContentsMargins(0, 0, 0, 0)
+
+        sub_tabs = QTabWidget()
+        self.harmonization_tab = HarmonizationTab()
+        self.ignore_tab = IgnoreListTab()
+        sub_tabs.addTab(self.harmonization_tab, "Mappings")
+        sub_tabs.addTab(self.ignore_tab, "Ignore list")
+        container_layout.addWidget(sub_tabs)
+
+        # Keep a reference for tests that want to reach the wrapper.
+        self.harmonization_subtabs = sub_tabs
+
+        self.tabs.addTab(container, "Tag Harmonization")
 
     # -- Tab 3: Gemini Prompts --
     def _build_gemini_prompts_tab(self):
@@ -306,9 +353,20 @@ class SettingsDialog(QDialog):
     def set_settings(self, settings_dict: dict):
         self.gemini_api_key_edit.setText(settings_dict.get("gemini_api_key", ""))
 
-        self.gemini_model_list.clear()
-        for m in settings_dict.get("gemini_models", []):
-            self.gemini_model_list.addItem(m)
+        self.gemini_extras_list.clear()
+        for m in settings_dict.get("gemini_extra_models", []):
+            self.gemini_extras_list.addItem(m)
+
+        cache_size = len(settings_dict.get("gemini_models_cache", []) or [])
+        fetched_at = settings_dict.get("gemini_models_cache_fetched_at")
+        if fetched_at:
+            self.set_gemini_refresh_status(
+                f"Cached {cache_size} models — last refreshed {fetched_at}"
+            )
+        elif cache_size:
+            self.set_gemini_refresh_status(f"Cached {cache_size} models")
+        else:
+            self.set_gemini_refresh_status("No cached models — click Refresh.")
 
         self.hf_caption_model_list.clear()
         for m in settings_dict.get("hf_caption_models", []):
@@ -338,9 +396,9 @@ class SettingsDialog(QDialog):
         self._save_gemini_prompt_content()
         self._save_hf_prompt_content()
 
-        gemini_models = [
-            self.gemini_model_list.item(i).text()
-            for i in range(self.gemini_model_list.count())
+        gemini_extras = [
+            self.gemini_extras_list.item(i).text()
+            for i in range(self.gemini_extras_list.count())
         ]
         hf_caption_models = [
             self.hf_caption_model_list.item(i).text()
@@ -352,7 +410,7 @@ class SettingsDialog(QDialog):
         ]
         return {
             "gemini_api_key": self.gemini_api_key_edit.text(),
-            "gemini_models": gemini_models,
+            "gemini_extra_models": gemini_extras,
             "hf_caption_models": hf_caption_models,
             "hf_tag_models": hf_tag_models,
             "hf_api_key": self.hf_api_key_entry.text(),

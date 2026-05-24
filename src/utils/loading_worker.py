@@ -15,6 +15,16 @@ class DirectoryLoadWorker(QThread):
         self.paths = paths
 
     def run(self):
+        # Open ONE session for the entire load. Each subdir is committed as a
+        # batch — partial progress is durable. If the DB isn't available yet
+        # (e.g. unit tests that don't init it), reconcile silently no-ops.
+        session = None
+        try:
+            from src.db.engine import get_session_factory
+            session = get_session_factory()()
+        except Exception:
+            session = None
+
         result = {}
         total = len(self.paths)
         for i, (name, path) in enumerate(self.paths):
@@ -24,7 +34,19 @@ class DirectoryLoadWorker(QThread):
                     if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS:
                         items.append(CaptionItem(f, name))
             result[name] = items
+
+            if session is not None:
+                try:
+                    from src.services import image_sync_service
+                    image_sync_service.reconcile_items(session, items)
+                    session.commit()
+                except Exception:
+                    session.rollback()
+
             self.progress.emit(i + 1, total)
+
+        if session is not None:
+            session.close()
         self.load_complete.emit(result)
 
 

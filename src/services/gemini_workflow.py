@@ -19,7 +19,59 @@ class GeminiBatchWorkflow:
             print(message)
 
     def _find_fallback_images(self, input_dirs, output_root):
+        """Find images whose output caption is missing, empty, or unchanged
+        from input. In §3.6 in-place mode (output_root resolves to the same
+        directory as the input root) the comparison is meaningless because
+        output and input ARE the same file; we use the DB's
+        `image_processing_state.autocaptioned_at IS NULL` query instead."""
+        # Detect in-place mode.
+        in_place = False
+        for input_dir in input_dirs:
+            try:
+                if Path(input_dir).resolve().parent == Path(output_root).resolve():
+                    in_place = True
+                    break
+            except Exception:
+                pass
+
         fallback_paths = set()
+        if in_place:
+            # DB-backed query: any image whose autocaptioned_at IS NULL.
+            try:
+                from src.db.engine import get_session_factory
+                from src.repositories import image_record_repo, image_state_repo
+                from src.utils.image_hash import image_hash
+            except Exception:
+                # No DB → conservatively re-caption everything.
+                for input_dir in input_dirs:
+                    input_path = Path(input_dir)
+                    for img_file in input_path.iterdir():
+                        if img_file.suffix.lower() in IMAGE_EXTENSIONS:
+                            fallback_paths.add(str(img_file))
+                return fallback_paths
+
+            session = get_session_factory()()
+            try:
+                for input_dir in input_dirs:
+                    input_path = Path(input_dir)
+                    for img_file in input_path.iterdir():
+                        if img_file.suffix.lower() not in IMAGE_EXTENSIONS:
+                            continue
+                        try:
+                            h = image_hash(img_file)
+                        except Exception:
+                            fallback_paths.add(str(img_file))
+                            continue
+                        rec = image_record_repo.get_by_hash(session, h)
+                        if rec is None:
+                            fallback_paths.add(str(img_file))
+                        elif not image_state_repo.is_captioned(session, rec.id):
+                            fallback_paths.add(str(img_file))
+            finally:
+                session.close()
+            return fallback_paths
+
+        # Out-of-place: the existing input-vs-output text comparison.
         for input_dir in input_dirs:
             input_path = Path(input_dir)
             concept_name = input_path.name

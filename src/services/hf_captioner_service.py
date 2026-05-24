@@ -2,6 +2,7 @@ import threading
 from pathlib import Path
 
 from src.services.hf_base import HuggingFaceModelService
+from src.services.hf_gpu_arbiter import HFGpuArbiter
 
 
 class HuggingFaceCaptionerService(HuggingFaceModelService):
@@ -29,6 +30,7 @@ class HuggingFaceCaptionerService(HuggingFaceModelService):
             self.unload_model()
 
             try:
+                HFGpuArbiter.instance().acquire(self)
                 self._processor = AutoProcessor.from_pretrained(model_name)
                 self._model = LlavaForConditionalGeneration.from_pretrained(
                     model_name, dtype=torch.bfloat16, device_map=0
@@ -40,6 +42,7 @@ class HuggingFaceCaptionerService(HuggingFaceModelService):
                 self._model = None
                 self._processor = None
                 self._current_model_name = None
+                HFGpuArbiter.instance().release(self)
                 self.load_error.emit(str(e))
                 raise
 
@@ -55,6 +58,7 @@ class HuggingFaceCaptionerService(HuggingFaceModelService):
             self._current_model_name = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            HFGpuArbiter.instance().release(self)
             self.model_unloaded.emit()
 
     def predict(self, image_path: Path, prompt_text: str) -> str:

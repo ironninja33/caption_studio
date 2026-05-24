@@ -4,6 +4,16 @@ from google import genai
 from google.genai import types
 
 
+_VISION_DENYLIST_KEYWORDS = (
+    "embedding",  # text-embedding models
+    "tts",        # text-to-speech
+    "audio",      # audio-input/output models
+    "image-",     # image-generation/edit endpoints (e.g. "imagen-image-…")
+    "imagen",     # imagen image generators
+    "veo",        # video generators
+)
+
+
 class GeminiService:
     MIME_TYPES = {
         '.jpg': 'image/jpeg',
@@ -17,6 +27,26 @@ class GeminiService:
 
     def __init__(self, api_key: str):
         self.client = genai.Client(api_key=api_key)
+
+    def list_models(self) -> list[str]:
+        """Discover vision-capable generateContent models.
+
+        Returns sorted list of model names (without the `models/` prefix).
+        Raises whatever the SDK raises on auth/network failure.
+        """
+        out: list[str] = []
+        for m in self.client.models.list():
+            actions = set(getattr(m, "supported_actions", []) or [])
+            if "generateContent" not in actions:
+                continue
+            name = (m.name or "").removeprefix("models/")
+            if not name:
+                continue
+            lower = name.lower()
+            if any(kw in lower for kw in _VISION_DENYLIST_KEYWORDS):
+                continue
+            out.append(name)
+        return sorted(set(out))
 
     def predict(self, image_path: Path, model_name: str, prompt_text: str) -> str:
         with open(image_path, 'rb') as f:

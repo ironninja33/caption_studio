@@ -73,8 +73,10 @@ def test_new_install_has_default_tag_and_caption_models(settings_in_tmp):
     s = settings_in_tmp.instance()
     assert isinstance(s.hf_caption_models, list)
     assert isinstance(s.hf_tag_models, list)
-    # The known SmilingWolf tagger is wired into defaults.
+    # All three taggers from the request file are wired into defaults.
     assert any("wd-eva02" in m for m in s.hf_tag_models)
+    assert any("pixai-tagger" in m for m in s.hf_tag_models)
+    assert any("taggerine" in m for m in s.hf_tag_models)
 
 
 def test_tagger_settings_defaults(settings_in_tmp):
@@ -106,3 +108,25 @@ def test_legacy_hf_models_attribute_removed(settings_in_tmp):
     new names."""
     s = settings_in_tmp.instance()
     assert not hasattr(s, "hf_models")
+
+
+def test_existing_hf_tag_models_get_new_defaults_appended(settings_in_tmp):
+    """Existing users upgrading should inherit newly-added default taggers."""
+    _write_legacy(settings_in_tmp.CONFIG_DIR, {
+        "hf_tag_models": [
+            "SmilingWolf/wd-eva02-large-tagger-v3",
+            "pixai-labs/pixai-tagger-v0.9",
+        ],
+    })
+    s = settings_in_tmp.instance()
+    assert any("taggerine" in m for m in s.hf_tag_models)
+    # User's existing entries preserved.
+    assert "SmilingWolf/wd-eva02-large-tagger-v3" in s.hf_tag_models
+
+
+def test_migration_does_not_duplicate(settings_in_tmp):
+    _write_legacy(settings_in_tmp.CONFIG_DIR, {
+        "hf_tag_models": ["lodestones/taggerine"],
+    })
+    s = settings_in_tmp.instance()
+    assert s.hf_tag_models.count("lodestones/taggerine") == 1

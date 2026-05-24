@@ -11,25 +11,32 @@ class AppSettings:
 
     DEFAULTS = {
         "gemini_api_key": "",
-        "gemini_models": [
-            "gemini-3-pro-preview",
-            "gemini-3.1-pro-preview",
-            "gemini-3-flash-preview",
-            "gemini-2.5-pro",
-        ],
+        "gemini_models_cache": [],
+        "gemini_models_cache_fetched_at": None,  # ISO 8601 string or None
+        "gemini_extra_models": [],
         "hf_caption_models": [
             "fancyfeast/llama-joycaption-beta-one-hf-llava",
         ],
         "hf_tag_models": [
             "SmilingWolf/wd-eva02-large-tagger-v3",
             "pixai-labs/pixai-tagger-v0.9",
+            "lodestones/taggerine",
         ],
         "tagger_batch_size": 4,
         "harmonize_autotags": True,
         "hide_unmatched_autotags": False,
+        "highlight_unknown_user_tags": False,
+        "unmatched_highlight_color": "#B71C1C",
+        "captioned_highlight_color": "#2E7D32",
+        "user_tag_onboarding_dismissed": False,
         "last_root_directory": None,
         "last_output_directory": None,
-        "last_bulk_model": None,
+        "last_manual_gemini_model": None,
+        "last_manual_gemini_prompt": None,
+        "last_manual_hf_caption_model": None,
+        "last_manual_hf_caption_prompt": None,
+        "last_manual_hf_tag_model": None,
+        "last_bulk_gemini_model": None,
         "merge_output_directory": None,
         "merge_conflict_mode": "overwrite",
         "merge_delete_source": False,
@@ -74,6 +81,27 @@ class AppSettings:
             self._data["hf_caption_models"] = self._data["hf_models"]
         self._data.pop("hf_models", None)
 
+        # Phase 0.5: gemini_models (user-edited list) -> gemini_extra_models.
+        # Preserve any custom entries the user had added in the old UI.
+        if "gemini_models" in self._data:
+            legacy = self._data.pop("gemini_models")
+            if "gemini_extra_models" not in self._data:
+                self._data["gemini_extra_models"] = list(legacy or [])
+
+        # Phase 0.5: last_bulk_model -> last_bulk_gemini_model.
+        if "last_bulk_model" in self._data and "last_bulk_gemini_model" not in self._data:
+            self._data["last_bulk_gemini_model"] = self._data["last_bulk_model"]
+        self._data.pop("last_bulk_model", None)
+
+        # Idempotent: ensure every model name in `hf_tag_models` defaults is
+        # also present in the user's stored list. (Existing users upgrading
+        # would otherwise miss models we add to the defaults later.)
+        if "hf_tag_models" in self._data and isinstance(self._data["hf_tag_models"], list):
+            existing_lower = {m.lower() for m in self._data["hf_tag_models"]}
+            for default_model in self.DEFAULTS["hf_tag_models"]:
+                if default_model.lower() not in existing_lower:
+                    self._data["hf_tag_models"].append(default_model)
+
     def save(self):
         self.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         with open(self.SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -88,12 +116,28 @@ class AppSettings:
         self._data["gemini_api_key"] = value
 
     @property
-    def gemini_models(self) -> list[str]:
-        return self._data.get("gemini_models", list(self.DEFAULTS["gemini_models"]))
+    def gemini_models_cache(self) -> list[str]:
+        return self._data.get("gemini_models_cache", list(self.DEFAULTS["gemini_models_cache"]))
 
-    @gemini_models.setter
-    def gemini_models(self, value: list[str]):
-        self._data["gemini_models"] = value
+    @gemini_models_cache.setter
+    def gemini_models_cache(self, value: list[str]):
+        self._data["gemini_models_cache"] = list(value)
+
+    @property
+    def gemini_models_cache_fetched_at(self) -> str | None:
+        return self._data.get("gemini_models_cache_fetched_at")
+
+    @gemini_models_cache_fetched_at.setter
+    def gemini_models_cache_fetched_at(self, value: str | None):
+        self._data["gemini_models_cache_fetched_at"] = value
+
+    @property
+    def gemini_extra_models(self) -> list[str]:
+        return self._data.get("gemini_extra_models", list(self.DEFAULTS["gemini_extra_models"]))
+
+    @gemini_extra_models.setter
+    def gemini_extra_models(self, value: list[str]):
+        self._data["gemini_extra_models"] = list(value)
 
     @property
     def hf_caption_models(self) -> list[str]:
@@ -152,12 +196,92 @@ class AppSettings:
         self._data["last_output_directory"] = value
 
     @property
-    def last_bulk_model(self) -> str | None:
-        return self._data.get("last_bulk_model", self.DEFAULTS["last_bulk_model"])
+    def last_bulk_gemini_model(self) -> str | None:
+        return self._data.get("last_bulk_gemini_model")
 
-    @last_bulk_model.setter
-    def last_bulk_model(self, value: str | None):
-        self._data["last_bulk_model"] = value
+    @last_bulk_gemini_model.setter
+    def last_bulk_gemini_model(self, value: str | None):
+        self._data["last_bulk_gemini_model"] = value
+
+    @property
+    def last_manual_gemini_model(self) -> str | None:
+        return self._data.get("last_manual_gemini_model")
+
+    @last_manual_gemini_model.setter
+    def last_manual_gemini_model(self, value: str | None):
+        self._data["last_manual_gemini_model"] = value
+
+    @property
+    def last_manual_gemini_prompt(self) -> str | None:
+        return self._data.get("last_manual_gemini_prompt")
+
+    @last_manual_gemini_prompt.setter
+    def last_manual_gemini_prompt(self, value: str | None):
+        self._data["last_manual_gemini_prompt"] = value
+
+    @property
+    def last_manual_hf_caption_model(self) -> str | None:
+        return self._data.get("last_manual_hf_caption_model")
+
+    @last_manual_hf_caption_model.setter
+    def last_manual_hf_caption_model(self, value: str | None):
+        self._data["last_manual_hf_caption_model"] = value
+
+    @property
+    def last_manual_hf_caption_prompt(self) -> str | None:
+        return self._data.get("last_manual_hf_caption_prompt")
+
+    @last_manual_hf_caption_prompt.setter
+    def last_manual_hf_caption_prompt(self, value: str | None):
+        self._data["last_manual_hf_caption_prompt"] = value
+
+    @property
+    def last_manual_hf_tag_model(self) -> str | None:
+        return self._data.get("last_manual_hf_tag_model")
+
+    @last_manual_hf_tag_model.setter
+    def last_manual_hf_tag_model(self, value: str | None):
+        self._data["last_manual_hf_tag_model"] = value
+
+    @property
+    def highlight_unknown_user_tags(self) -> bool:
+        return self._data.get("highlight_unknown_user_tags",
+                              self.DEFAULTS["highlight_unknown_user_tags"])
+
+    @highlight_unknown_user_tags.setter
+    def highlight_unknown_user_tags(self, value: bool):
+        self._data["highlight_unknown_user_tags"] = bool(value)
+
+    @property
+    def unmatched_highlight_color(self) -> str:
+        return self._data.get(
+            "unmatched_highlight_color",
+            self.DEFAULTS["unmatched_highlight_color"],
+        )
+
+    @unmatched_highlight_color.setter
+    def unmatched_highlight_color(self, value: str):
+        self._data["unmatched_highlight_color"] = value
+
+    @property
+    def captioned_highlight_color(self) -> str:
+        return self._data.get(
+            "captioned_highlight_color",
+            self.DEFAULTS["captioned_highlight_color"],
+        )
+
+    @captioned_highlight_color.setter
+    def captioned_highlight_color(self, value: str):
+        self._data["captioned_highlight_color"] = value
+
+    @property
+    def user_tag_onboarding_dismissed(self) -> bool:
+        return self._data.get("user_tag_onboarding_dismissed",
+                              self.DEFAULTS["user_tag_onboarding_dismissed"])
+
+    @user_tag_onboarding_dismissed.setter
+    def user_tag_onboarding_dismissed(self, value: bool):
+        self._data["user_tag_onboarding_dismissed"] = bool(value)
 
     @property
     def merge_output_directory(self) -> str | None:

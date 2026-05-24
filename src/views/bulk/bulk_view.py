@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (
     QCheckBox, QFileDialog,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QSettings
+from PyQt6.QtGui import QBrush, QColor
 
 
 class BulkCaptionerView(QWidget):
@@ -257,6 +258,34 @@ class BulkCaptionerView(QWidget):
     def set_subdirectories(self, names: list[str]):
         self.dir_list.clear()
         self.dir_list.addItems(names)
+        self._apply_captioned_highlight()
+
+    def set_captioned_subdirs(self, names):
+        """Mark these subdir names (all-captioned) with the captioned color."""
+        self._captioned_subdirs = set(names or [])
+        self._apply_captioned_highlight()
+
+    def set_captioned_highlight_color(self, color):
+        c = color if isinstance(color, QColor) else QColor(color)
+        if c.isValid():
+            self._captioned_color = c
+            self._apply_captioned_highlight()
+
+    def _apply_captioned_highlight(self):
+        # Lazy-init defaults so this works regardless of call order.
+        if not hasattr(self, "_captioned_subdirs"):
+            self._captioned_subdirs = set()
+        if not hasattr(self, "_captioned_color"):
+            self._captioned_color = QColor("#2E7D32")
+        brush = QBrush(self._captioned_color)
+        for i in range(self.dir_list.count()):
+            item = self.dir_list.item(i)
+            if item is None:
+                continue
+            if item.text() in self._captioned_subdirs:
+                item.setForeground(brush)
+            else:
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
 
     def set_models(self, models: list[str]):
         self.model_combo.clear()
