@@ -19,10 +19,25 @@ DEFAULT_HIGHLIGHT_COLOR = QColor("#B71C1C")
 ROLE_SUBDIR_NAME = Qt.ItemDataRole.UserRole + 1
 
 
-def _display(name: str, count: int | None) -> str:
+def _display(
+    name: str,
+    count: int | None,
+    *,
+    visible_count: int | None = None,
+    chip: object | None = None,
+) -> str:
+    """`name`, `name  (N)`, `name  (visible / total)`, optionally with
+    `  [MAC]` appended. Empty subdirs (count == 0) get no chip (per
+    docs/plans/claude_state_indicators.md decision)."""
     if count is None:
         return name
-    return f"{name}  ({count})"
+    if visible_count is not None and visible_count != count:
+        body = f"{name}  ({visible_count} / {count})"
+    else:
+        body = f"{name}  ({count})"
+    if chip is not None and count > 0:
+        body = f"{body}  {chip}"
+    return body
 
 
 class _DropList(QListWidget):
@@ -223,18 +238,91 @@ class SubdirectoryPane(QWidget):
             self.dir_list.addItem(item)
         self._apply_highlight()
 
-    def set_subdir_counts(self, counts: dict[str, int]):
+    def set_subdir_counts(
+        self,
+        counts: dict[str, int],
+        *,
+        visible_counts: dict[str, int] | None = None,
+    ):
         """Push image counts; each row's display text becomes "name (N)".
-        Subdirs missing from `counts` show `(0)`. Full text is also set as
-        the per-item tooltip so users can read elided rows on hover."""
+        Subdirs missing from `counts` show `(0)`. When `visible_counts`
+        is supplied AND differs from `counts` for a subdir, the row reads
+        `(visible / total)` instead — used by the View-menu filter on
+        the manual side. Full text is mirrored to the tooltip so elided
+        rows are readable on hover."""
         self._counts = dict(counts or {})
+        self._visible_counts = dict(visible_counts or {})
+        self._reapply_display()
+
+    def set_subdir_chips(
+        self,
+        chips: dict[str, object | None],
+        *,
+        tooltips: dict[str, str] | None = None,
+    ):
+        """Push per-subdir aggregate `[MAC]` chips. Pass `None` for a
+        subdir (or omit it) to drop the chip from that row — used for
+        empty subdirs. `tooltips` is the human-readable description
+        from `state_chip.chip_tooltip(...)` and is appended below the
+        display text in the tooltip."""
+        self._chips = dict(chips or {})
+        self._chip_tooltips = dict(tooltips or {})
+        self._reapply_display()
+
+    def update_subdir_chip(
+        self,
+        name: str,
+        chip: object | None,
+        *,
+        tooltip: str | None = None,
+        visible_count: int | None = None,
+    ):
+        """Targeted single-subdir update: mutate just the chip (and
+        optionally the visible_count) for `name`, then re-render. Used
+        on per-image state changes (manual tag add, caption set, etc.)
+        so the chip stays in sync without recomputing every subdir.
+        Pass `chip=None` to drop the chip from that row."""
+        chips = getattr(self, "_chips", None)
+        if chips is None:
+            self._chips = {}
+        self._chips[name] = chip
+        if not hasattr(self, "_chip_tooltips"):
+            self._chip_tooltips = {}
+        if tooltip is not None:
+            self._chip_tooltips[name] = tooltip
+        else:
+            self._chip_tooltips.pop(name, None)
+        if visible_count is not None:
+            if not hasattr(self, "_visible_counts"):
+                self._visible_counts = {}
+            self._visible_counts[name] = visible_count
+        self._reapply_display()
+
+    def _reapply_display(self):
+        """Re-render every row from the cached counts + chips. Called
+        whenever counts, visible counts, or chips change."""
+        counts    = getattr(self, "_counts", {})
+        visibles  = getattr(self, "_visible_counts", {})
+        chips     = getattr(self, "_chips", {})
+        chip_tips = getattr(self, "_chip_tooltips", {})
+        # Show `(0)` for missing subdirs only after counts have been
+        # pushed at least once. Before that (initial set_subdirectories
+        # render), keep rows as bare names.
+        default = 0 if counts else None
         for i in range(self.dir_list.count()):
             item = self.dir_list.item(i)
+            if item is None:
+                continue
             name = self._name_of(item)
-            count = self._counts.get(name, 0)
-            text = _display(name, count)
+            count = counts.get(name, default)
+            vis   = visibles.get(name)
+            chip  = chips.get(name)
+            text = _display(name, count, visible_count=vis, chip=chip)
             item.setText(text)
-            item.setToolTip(text)
+            tip = text
+            if chip is not None and name in chip_tips:
+                tip = f"{text}\n{chip_tips[name]}"
+            item.setToolTip(tip)
 
     def set_unmatched_subdirs(self, names: set[str]):
         """Color foreground of every subdir item that is in `names` (i.e.

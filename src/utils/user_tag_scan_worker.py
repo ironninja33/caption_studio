@@ -9,7 +9,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 # We reuse the same `_TAG_PREFIX` regex / `_parse_text` semantics as
 # CaptionItem so the scan agrees with what the manual UI considers a tag.
-from src.models.caption_item import CaptionItem, _TAG_PREFIX
+from src.models.caption_item import CaptionItem, parse_caption_text
 
 
 class UserTagScanWorker(QThread):
@@ -67,13 +67,8 @@ class UserTagScanWorker(QThread):
 
 
 def _extract_tags(text: str) -> list[str]:
-    """Parse a `.txt` body using the same conventions as CaptionItem."""
-    if not text:
-        return []
-    m = _TAG_PREFIX.match(text)
-    if m:
-        return [t.strip() for t in m.group(1).split(",") if t.strip()]
-    # No tag prefix => either pure caption or all-tags-no-caption.
-    if text[0].isupper():
-        return []
-    return [t.strip() for t in text.split(",") if t.strip()]
+    """Parse a `.txt` body using the same conventions as CaptionItem
+    (delegates to the shared `parse_caption_text` helper so the scanner
+    and the live captioner can't drift out of sync)."""
+    tags, _caption = parse_caption_text(text)
+    return tags

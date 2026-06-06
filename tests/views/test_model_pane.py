@@ -85,3 +85,26 @@ def test_stop_signal_relays(qapp):
     pane.hf_section.stop_btn.setEnabled(True)
     pane.hf_section.stop_btn.click()
     assert received == [True]
+
+
+def test_status_label_is_selectable_and_wraps(qapp):
+    """Long captioner error messages need to be copyable so users can
+    paste them into bug reports, and they must word-wrap so they don't
+    expand the captioning pane horizontally and crowd out the other
+    panes."""
+    from PyQt6.QtCore import Qt
+    pane = ModelPane()
+    for section in (pane.gemini_section, pane.hf_section):
+        flags = section.status_label.textInteractionFlags()
+        assert flags & Qt.TextInteractionFlag.TextSelectableByMouse, (
+            f"{section!r}: status_label must be mouse-selectable"
+        )
+        assert section.status_label.wordWrap() is True, (
+            f"{section!r}: status_label must word-wrap"
+        )
+
+
+def test_set_caption_error_routes_to_status_label(qapp):
+    pane = ModelPane()
+    pane.set_caption_error("gemini", "boom: 400 INVALID_ARGUMENT")
+    assert "boom" in pane.gemini_section.status_label.text()

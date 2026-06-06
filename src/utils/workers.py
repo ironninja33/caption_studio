@@ -100,6 +100,7 @@ class BatchWorker(QThread):
         merge_captions,
         delete_on_completion,
         fallback_only=False,
+        uncaptioned_only=False,
     ):
         super().__init__()
         self.workflow = workflow
@@ -111,6 +112,7 @@ class BatchWorker(QThread):
         self.merge_captions = merge_captions
         self.delete_on_completion = delete_on_completion
         self.fallback_only = fallback_only
+        self.uncaptioned_only = uncaptioned_only
 
         self.workflow.log_callback = self.log_signal.emit
         self.workflow.progress_callback = self.progress_signal.emit
@@ -126,5 +128,6 @@ class BatchWorker(QThread):
             merge_captions=self.merge_captions,
             delete_on_completion=self.delete_on_completion,
             fallback_only=self.fallback_only,
+            uncaptioned_only=self.uncaptioned_only,
         )
         self.finished_signal.emit()

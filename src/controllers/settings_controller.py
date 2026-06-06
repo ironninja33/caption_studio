@@ -42,10 +42,20 @@ class SettingsController(QObject):
     # Emitted when the user picks a new captioned-subdir color. The bulk
     # controller pushes it into the bulk view's subdir list.
     captioned_color_changed = pyqtSignal(str)
+    # Emitted when the user picks a new passthrough-block (review-row) color.
+    passthrough_block_color_changed = pyqtSignal(str)
+    # Emitted when the user picks a new individually-accepted color.
+    individually_accepted_color_changed = pyqtSignal(str)
     # Emitted when the harmonization tab creates a new (raw_tag, user_tag)
     # mapping. The manual controller listens and promotes any matching
     # unmatched rows on already-loaded images.
     mapping_added = pyqtSignal(str, str)  # raw_tag, user_tag_name
+    # Tag-state actions dispatched from the harmonization tab (right-click
+    # on a whitelist row). Routed to the manual controller.
+    harmonization_tag_action = pyqtSignal(str, str)  # user_tag, action_id
+    # One-click suggestion actions from the suggestions panel.
+    harmonization_promote_suggestion = pyqtSignal(str)
+    harmonization_delete_from_whitelist = pyqtSignal(str)
 
     def __init__(self, settings: AppSettings, collection_model=None):
         super().__init__()
@@ -275,6 +285,55 @@ class SettingsController(QObject):
     # Harmonization tab
     # ------------------------------------------------------------------
 
+    def _compute_per_state_counts(
+        self, user_tag_names: set[str],
+    ) -> dict[str, dict[str, int]]:
+        """For each whitelist name, count loaded `image_tag` rows by state.
+        Returns {whitelist_name: {'manual': n, 'whitelist': n, 'accepted': n,
+        'blocked': n}}."""
+        out: dict[str, dict[str, int]] = {
+            n: {"manual": 0, "whitelist": 0, "accepted": 0, "blocked": 0}
+            for n in user_tag_names
+        }
+        if self.collection_model is None or not user_tag_names:
+            return out
+        try:
+            from src.db.engine import get_session_factory
+            from src.repositories import image_tag_repo
+            session = get_session_factory()()
+        except Exception:
+            return out
+        try:
+            ids = [
+                it.record_id for it in self.collection_model.get_all_items_flat()
+                if it.record_id is not None
+            ]
+            if not ids:
+                return out
+            from src.db.schema import ImageTag
+            from sqlalchemy import select, func
+            lower_set = {n.lower(): n for n in user_tag_names}
+            rows = session.execute(
+                select(ImageTag.tag_text, ImageTag.state).where(
+                    ImageTag.image_id.in_(ids),
+                )
+            ).all()
+            for r in rows:
+                canon = lower_set.get((r.tag_text or "").lower())
+                if canon is None:
+                    continue
+                if r.state == "manual":
+                    out[canon]["manual"] += 1
+                elif r.state == "whitelist":
+                    out[canon]["whitelist"] += 1
+                elif r.state == "individually_accepted":
+                    out[canon]["accepted"] += 1
+                elif r.state == "individually_blocked":
+                    out[canon]["blocked"] += 1
+        finally:
+            session.close()
+        return out
+
     def _compute_dataset_counts(self, user_tag_names: set[str]) -> dict[str, int]:
         """For each user tag, count how many images in the currently loaded
         dataset carry that tag (case-insensitive match against the .txt-
@@ -318,42 +377,40 @@ class SettingsController(QObject):
             if session is None:
                 return
             try:
-                from src.repositories import user_tag_repo, autotag_mapping_repo
-                # Build {user_tag.name: [(mapping_id, raw_tag), ...]} with EVERY
-                # user_tag included (even those with no mappings).
+                from src.repositories import (
+                    user_tag_repo, autotag_mapping_repo,
+                )
                 names = user_tag_repo.all_names(session)
                 mappings = autotag_mapping_repo.list_all(session)
                 by_name: dict[str, list[tuple[int, str]]] = {n: [] for n in names}
                 for m, ut in mappings:
                     by_name.setdefault(ut.name, []).append((m.id, m.raw_tag))
                 counts = self._compute_dataset_counts(set(by_name.keys()))
-                tab.set_data(by_name, counts)
+                psc = self._compute_per_state_counts(set(by_name.keys()))
+                tab.set_data(by_name, counts, per_state_counts=psc)
             finally:
                 session.close()
+            refresh_suggestions()
 
-        def on_scan_requested(path):
-            from src.utils.user_tag_scan_worker import UserTagScanWorker
-            worker = UserTagScanWorker(path, parent=dialog)
-
-            def on_done(new_tags, already_known):
-                tab.hide_scan_progress()
-                summary = f"{new_tags} new, {already_known} already known"
-                tab.set_scan_status(f"Scanned {path}: {summary}", "ok")
-                tab.add_recent_scan(path, summary)
-                refresh_table()
-
-            def on_error(msg):
-                tab.hide_scan_progress()
-                tab.set_scan_status(f"Scan failed: {msg}", "error")
-
-            worker.progress.connect(tab.set_scan_progress)
-            worker.done.connect(on_done)
-            worker.error.connect(on_error)
-            tab.set_scan_status(f"Scanning {path}…", "info")
-            tab.set_scan_progress(0, 0)
-            worker.start()
-            # Keep a strong ref so it isn't garbage-collected mid-run.
-            self._active_scan_worker = worker
+        def refresh_suggestions():
+            session = open_session()
+            if session is None:
+                return
+            try:
+                from src.repositories import image_tag_lineage_repo
+                wl = image_tag_lineage_repo.whitelist_suggestions(
+                    session, min_accepts=3,
+                )
+                blk = image_tag_lineage_repo.block_suggestions(
+                    session, min_blocks=3,
+                )
+            finally:
+                session.close()
+            tab.set_suggestions(
+                [(s.raw_key, s.accepts, s.images_touched) for s in wl],
+                [(s.tag_text, s.blocks, s.images_touched, s.block_rate)
+                 for s in blk],
+            )
 
         def on_add_mapping(user_tag_name: str, raw_tag: str):
             session = open_session()
@@ -423,14 +480,52 @@ class SettingsController(QObject):
             self.settings.save()
             self.captioned_color_changed.emit(hex_color)
 
+        def on_passthrough_color_changed(hex_color: str):
+            self.settings.passthrough_block_color = hex_color
+            self.settings.save()
+            self.passthrough_block_color_changed.emit(hex_color)
+
+        def on_indiv_accepted_color_changed(hex_color: str):
+            self.settings.individually_accepted_color = hex_color
+            self.settings.save()
+            self.individually_accepted_color_changed.emit(hex_color)
+
+        def on_tag_action(user_tag: str, action_id: str):
+            """Settings-tab action routed via the same dispatch the
+            caption pane uses. The manual controller listens for the
+            equivalent signal."""
+            # Re-emit on a controller-level signal that the app_controller
+            # can route into the manual controller's action dispatcher.
+            self.harmonization_tag_action.emit(user_tag, action_id)
+            refresh_table()
+
+        def on_promote_suggestion(raw_key: str):
+            self.harmonization_promote_suggestion.emit(raw_key)
+            refresh_table()
+
+        def on_delete_from_whitelist_suggestion(tag_text: str):
+            self.harmonization_delete_from_whitelist.emit(tag_text)
+            refresh_table()
+
         tab.set_highlight_color(self.settings.unmatched_highlight_color)
         tab.set_captioned_color(self.settings.captioned_highlight_color)
-        tab.scan_requested.connect(on_scan_requested)
+        tab.set_passthrough_block_color(self.settings.passthrough_block_color)
+        tab.set_indiv_accepted_color(self.settings.individually_accepted_color)
         tab.add_mapping_requested.connect(on_add_mapping)
         tab.delete_mapping_requested.connect(on_delete_mapping)
         tab.rename_user_tag_requested.connect(on_rename_user_tag)
+        tab.refresh_requested.connect(refresh_table)
         tab.highlight_color_changed.connect(on_highlight_color_changed)
         tab.captioned_color_changed.connect(on_captioned_color_changed)
+        tab.passthrough_block_color_changed.connect(on_passthrough_color_changed)
+        tab.individually_accepted_color_changed.connect(
+            on_indiv_accepted_color_changed
+        )
+        tab.tag_action_requested.connect(on_tag_action)
+        tab.promote_suggestion_requested.connect(on_promote_suggestion)
+        tab.delete_from_whitelist_suggestion_requested.connect(
+            on_delete_from_whitelist_suggestion
+        )
 
         refresh_table()
 
@@ -438,9 +533,7 @@ class SettingsController(QObject):
         """Mirror of the right-click 'Ignore raw tag forever' flow: list
         every autotag_ignore row, support add/remove with a confirmation.
         """
-        from src.repositories import (
-            autotag_ignore_repo, image_tag_repo,
-        )
+        from src.repositories import autotag_ignore_repo
         from src.db.engine import get_session_factory
 
         tab = getattr(dialog, "ignore_tab", None)
@@ -463,8 +556,8 @@ class SettingsController(QObject):
             session = get_session_factory()()
             try:
                 autotag_ignore_repo.add(session, raw)
-                # Also wipe currently-loaded unmatched rows so the list
-                # change is visible without re-running the tagger.
+                # Wipe currently-loaded autotag-origin rows for this raw
+                # via image_tag.state filter (Phase 5).
                 if self.collection_model is not None:
                     record_ids = [
                         it.record_id for it in
@@ -472,8 +565,21 @@ class SettingsController(QObject):
                         if it.record_id is not None
                     ]
                     if record_ids:
-                        image_tag_repo.remove_unmatched_for_raw_across(
-                            session, record_ids, raw,
+                        from sqlalchemy import delete as sql_delete, func, or_
+                        from src.db.schema import ImageTag
+                        autotag_states = (
+                            "whitelist", "individually_accepted",
+                            "individually_blocked", "unmatched",
+                        )
+                        session.execute(
+                            sql_delete(ImageTag).where(
+                                ImageTag.image_id.in_(record_ids),
+                                ImageTag.state.in_(autotag_states),
+                                or_(
+                                    func.lower(ImageTag.raw_tag) == raw.lower(),
+                                    func.lower(ImageTag.tag_text) == raw.lower(),
+                                ),
+                            )
                         )
                 session.commit()
             finally:

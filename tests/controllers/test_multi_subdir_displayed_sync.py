@@ -112,9 +112,19 @@ def test_tag_lands_on_correct_image_after_multi_select(controller, qapp):
     selected_names = [it.image_path.name for it in selected]
     assert selected_names == ["sub_a_1.png", "sub_b_0.png"]
 
+    # Seed the whitelist with the tagger output names so they resolve to
+    # state='whitelist' (and land in .txt). Without this, post-Phase-5
+    # they'd go to state='unmatched' (not in .txt).
+    from src.db.engine import get_session_factory
+    from src.repositories import user_tag_repo
+    s = get_session_factory()()
+    user_tag_repo.upsert(s, "from_tagger_a")
+    user_tag_repo.upsert(s, "from_tagger_b")
+    s.commit()
+    s.close()
+
     # Wire the tagger state minimally and feed two per-image autotag results.
     ctrl._tagger_pending_items = selected
-    ctrl.settings.harmonize_autotags = False  # bypass the harmonization path
     ctrl._on_tag_result(0, [("from_tagger_a", 0.9)])
     qapp.processEvents()
     ctrl._on_tag_result(1, [("from_tagger_b", 0.9)])

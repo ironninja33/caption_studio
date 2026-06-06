@@ -49,6 +49,17 @@ class AppController:
         self.settings_controller.mapping_added.connect(
             self._on_mapping_added
         )
+        # Harmonization-tab state actions route to the manual controller's
+        # action dispatcher (same handler the caption pane uses).
+        self.settings_controller.harmonization_tag_action.connect(
+            self._on_harmonization_tag_action
+        )
+        self.settings_controller.harmonization_promote_suggestion.connect(
+            self._on_promote_suggestion
+        )
+        self.settings_controller.harmonization_delete_from_whitelist.connect(
+            self._on_delete_from_whitelist_suggestion
+        )
 
         self.manual_controller = ManualCaptionerController(
             self.manual_view,
@@ -71,6 +82,13 @@ class AppController:
         # see which images need another look.
         self.bulk_controller.caption_reconcile_done.connect(
             self.manual_controller._refresh_review_badges_for_displayed
+        )
+        # Bulk captioner writes captions to disk; the manual side's
+        # in-memory `_caption` is the stale value from construction,
+        # so without this reload the user has to restart the app to
+        # see the bulk results in the caption pane / thumbnail preview.
+        self.bulk_controller.caption_reconcile_done.connect(
+            self.manual_controller.reload_captions_from_disk
         )
 
         # Kick off a background Gemini-models refresh if the cache is stale.
@@ -96,6 +114,13 @@ class AppController:
             self.open_unmatched_dashboard
         )
         self.main_window.reset_reviews_signal.connect(self.on_reset_all_reviews)
+        self.main_window.ingest_dataset_signal.connect(self.open_ingest_dataset)
+        self.main_window.view_filter_changed.connect(
+            self.manual_controller.on_view_filter_changed
+        )
+        # Fire once so the initial QSettings-restored filter state takes
+        # effect on the first directory load.
+        self.main_window._emit_view_filter()
         # Hold a ref so the modeless dialog isn't GC'd while open.
         self._unmatched_dashboard = None
         self._unmatched_dashboard_ctrl = None
@@ -128,15 +153,36 @@ class AppController:
             self.main_window, "Open Directory", start
         )
         if path:
-            self._load_directory(path)
+            chosen_state = self._prompt_default_tag_state()
+            if chosen_state is None:
+                return  # user cancelled the classification dialog
+            self._load_directory(path, default_state=chosen_state)
 
-    def _load_directory(self, path: str):
+    def _prompt_default_tag_state(self) -> str | None:
+        """Q7 — show the per-image default-state dialog. Pre-fills with
+        the user's previously-chosen state. Returns the chosen state or
+        None if cancelled."""
+        from src.views.dialogs.default_tag_state_dialog import (
+            DefaultTagStateDialog,
+        )
+        chosen = DefaultTagStateDialog.prompt(
+            self.main_window,
+            initial_state=self.settings.last_default_new_tag_state,
+        )
+        if chosen is None:
+            return None
+        if chosen != self.settings.last_default_new_tag_state:
+            self.settings.last_default_new_tag_state = chosen
+            self.settings.save()
+        return chosen
+
+    def _load_directory(self, path: str, *, default_state: str = "manual"):
         self.directory_model.load_root(path)
         self.settings.last_root_directory = path
         self.settings.save()
         self.main_window.setWindowTitle(f"Caption Studio: {path}")
 
-        self.manual_controller.on_directory_loaded()
+        self.manual_controller.on_directory_loaded(default_state=default_state)
         self.bulk_controller.on_directory_loaded()
 
         # §3.5 — pop the auto-populate-from-history dialog if any image hash
@@ -240,38 +286,22 @@ class AppController:
         ) else None
 
     def _on_user_tag_renamed(self, old_name: str, new_name: str):
-        """Apply a user_tag rename to the open dataset: every CaptionItem
-        that carries `old_name` (case-insensitive) gets its tag updated to
-        `new_name`. If `new_name` is already present on an item (merge case),
-        the duplicate is deduped to a single entry."""
+        """Apply a user_tag rename (from the Settings tab) to the open
+        dataset. Uses `CaptionItem.rename_tag_by_name` which preserves
+        autotag confidence and runs the dedup invariant on serialize."""
         if not old_name or not new_name:
             return
-        old_lower = old_name.strip().lower()
-        new_lower = new_name.strip().lower()
+        changed_items = []
         for item in self.collection_model.get_all_items_flat():
-            tags = item.tags
-            changed = False
-            new_tags: list[str] = []
-            seen_lower: set[str] = set()
-            for tag in tags:
-                if tag.strip().lower() == old_lower:
-                    candidate = new_name
-                    changed = True
-                else:
-                    candidate = tag
-                if candidate.lower() in seen_lower:
-                    # Merge dedupe — drop the second occurrence.
-                    changed = True
-                    continue
-                seen_lower.add(candidate.lower())
-                new_tags.append(candidate)
-            if changed:
-                item.tags = new_tags
-        # In-memory vocabulary follows suit.
+            if item.rename_tag_by_name(old_name, new_name):
+                changed_items.append(item)
         self.tag_vocabulary.rename_tag(old_name, new_name)
-        # Refresh the manual UI to pick up the new name on the active item.
+        # Refresh the manual UI: active item's caption pane + every
+        # displayed thumbnail row that changed.
         if hasattr(self.manual_controller, "_render_active_item"):
             self.manual_controller._render_active_item()
+        if hasattr(self.manual_controller, "_refresh_previews_for"):
+            self.manual_controller._refresh_previews_for(changed_items)
 
     def open_fix_formats_dialog(self):
         """File menu → Fix image formats... Opens the dialog rooted at the
@@ -334,6 +364,61 @@ class AppController:
         dlg.finished.connect(lambda _r: _on_close())
         dlg.show()
 
+    def open_ingest_dataset(self):
+        """Spec §7.11.3 — File → Ingest existing dataset. Bulk-seeds the
+        whitelist by walking a known-good directory's .txt files."""
+        from src.utils.user_tag_scan_worker import UserTagScanWorker
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+        from pathlib import Path as _Path
+        from PyQt6.QtCore import Qt as _Qt
+
+        start = self.settings.last_root_directory or ""
+        path = QFileDialog.getExistingDirectory(
+            self.main_window,
+            "Choose a directory to scan for whitelist seeding",
+            start,
+        )
+        if not path:
+            return
+
+        progress = QProgressDialog(
+            "Scanning .txt files…", None, 0, 0, self.main_window,
+        )
+        progress.setWindowTitle("Ingest existing dataset")
+        progress.setWindowModality(_Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+
+        worker = UserTagScanWorker(_Path(path), parent=self.main_window)
+
+        def _on_progress(cur, total):
+            if total > 0:
+                progress.setMaximum(total)
+                progress.setValue(cur)
+
+        def _on_done(new_tags, already_known):
+            progress.close()
+            QMessageBox.information(
+                self.main_window, "Ingest complete",
+                f"Scanned {path}.\n\n"
+                f"{new_tags} new tag(s) added to the whitelist.\n"
+                f"{already_known} tag(s) already known.",
+            )
+            # Refresh suggestions / counts the next time settings opens.
+
+        def _on_error(msg):
+            progress.close()
+            QMessageBox.warning(
+                self.main_window, "Ingest failed", str(msg),
+            )
+
+        worker.progress.connect(_on_progress)
+        worker.done.connect(_on_done)
+        worker.error.connect(_on_error)
+        worker.start()
+        # Strong reference so the worker isn't GC'd mid-run.
+        self._ingest_scan_worker = worker
+
     def on_reset_all_reviews(self):
         """File menu → Reset all reviews. Asks confirmation, then delegates
         to ManualCaptionerController which clears reviewed_at for every
@@ -363,6 +448,59 @@ class AppController:
             self.manual_controller.promote_raw_across_dataset(
                 raw_tag, user_tag_name,
             )
+
+    def _on_harmonization_tag_action(self, user_tag: str, action_id: str):
+        """Bridge: settings-tab right-click on a whitelist row → manual
+        controller's tag-action dispatcher. Tag-action methods take
+        (item, tag_text) but the settings tab has no per-image context,
+        so we synthesize one using the first available loaded item."""
+        items = self.collection_model.get_all_items_flat()
+        if not items:
+            return
+        first = next(
+            (it for it in items if it.record_id is not None), None,
+        )
+        if first is None:
+            return
+        # Dispatch to the appropriate per-action handler. Each handler
+        # walks loaded_image_ids internally, so any item with a record_id
+        # is fine for the per-item arg.
+        ctrl = self.manual_controller
+        if action_id == "delete_from_whitelist":
+            ctrl._action_delete_from_whitelist(first, user_tag)
+        elif action_id == "blacklist":
+            ctrl._action_blacklist(first, user_tag)
+        else:
+            ctrl.on_tag_action(user_tag, action_id)
+
+    def _on_promote_suggestion(self, raw_key: str):
+        items = self.collection_model.get_all_items_flat()
+        first = next(
+            (it for it in items if it.record_id is not None), None,
+        )
+        if first is None:
+            # No loaded dataset — promote against an empty set.
+            from src.db.engine import get_session_factory
+            from src.services import tag_state_service
+            session = get_session_factory()()
+            try:
+                tag_state_service.promote_to_whitelist(
+                    session, raw_key, loaded_image_ids=[],
+                )
+                session.commit()
+            finally:
+                session.close()
+            return
+        self.manual_controller._action_add_to_whitelist(first, raw_key)
+
+    def _on_delete_from_whitelist_suggestion(self, tag_text: str):
+        items = self.collection_model.get_all_items_flat()
+        first = next(
+            (it for it in items if it.record_id is not None), None,
+        )
+        if first is None:
+            return
+        self.manual_controller._action_delete_from_whitelist(first, tag_text)
 
     def _maybe_prompt_user_tag_onboarding(self):
         """§3.7 first-run prompt. Skipped if the user has dismissed it or if

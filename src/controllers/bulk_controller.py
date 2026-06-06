@@ -51,6 +51,9 @@ class BulkCaptionerController(QObject):
         self.view.run_signal.connect(self.on_run)
         self.view.stop_signal.connect(self.on_stop)
         self.view.output_selected.connect(self._on_output_selected)
+        self.view.uncaptioned_filter_toggled.connect(
+            lambda _checked: self._refresh_subdir_counts()
+        )
 
     def _restore_last_selections(self):
         # last_bulk_gemini_model is restored centrally by populate_gemini_dropdown
@@ -121,7 +124,7 @@ class BulkCaptionerController(QObject):
         self.view.dir_list.clearSelection()
         for i in range(self.view.dir_list.count()):
             item = self.view.dir_list.item(i)
-            if item.text() in uncaptioned_subdirs:
+            if self.view._name_of(item) in uncaptioned_subdirs:
                 item.setSelected(True)
 
     def on_directory_loaded(self):
@@ -129,10 +132,120 @@ class BulkCaptionerController(QObject):
         auto-tracks the input root unless the user has explicitly chosen one
         during the current session."""
         self.view.set_subdirectories(self.directory.subdirectories)
+        self._refresh_subdir_counts()
         self._output_explicit = False
         if self.directory.root_directory is not None:
             self.view.output_label.setText(str(self.directory.root_directory))
         self._refresh_captioned_highlight()
+
+    def _refresh_subdir_counts(self):
+        """Push per-subdir image counts so each row reads `"name  (N)"`,
+        mirroring the manual captioner's subdirectory pane. When the
+        "Only caption uncaptioned images" checkbox is on, the count
+        slot becomes `(uncaptioned / total)`. Also computes per-subdir
+        `[MAC]` coverage chips in the same DB walk."""
+        if self.directory.root_directory is None:
+            self.view.set_subdir_counts({})
+            if hasattr(self.view, "set_subdir_chips"):
+                self.view.set_subdir_chips({})
+            return
+        uncaptioned_only = (
+            hasattr(self.view, "is_only_uncaptioned")
+            and self.view.is_only_uncaptioned()
+        )
+        from src.db.engine import get_session_factory
+        from src.utils.config import IMAGE_EXTENSIONS
+        from src.utils.image_hash import image_hash
+        from src.repositories import image_record_repo, image_state_repo
+        from src.utils import state_chip
+        totals:    dict[str, int] = {}
+        visibles:  dict[str, int] = {}
+        chips:     dict[str, object | None] = {}
+        tooltips:  dict[str, str] = {}
+        session = get_session_factory()()
+        try:
+            for sub in self.directory.subdirectories:
+                p = self.directory.get_subdirectory_path(sub)
+                n = 0
+                m_c = a_c = c_c = 0
+                uncap = 0
+                try:
+                    files = list(p.iterdir())
+                except OSError:
+                    files = []
+                for f in files:
+                    if (not f.is_file()
+                            or f.suffix.lower() not in IMAGE_EXTENSIONS):
+                        continue
+                    n += 1
+                    try:
+                        h = image_hash(f)
+                    except Exception:
+                        # Hash failure → conservatively treated as
+                        # uncaptioned (same rule as the upload filter).
+                        uncap += 1
+                        continue
+                    rec = image_record_repo.get_by_hash(session, h)
+                    if rec is None:
+                        uncap += 1
+                        continue
+                    row = image_state_repo.get(session, rec.id)
+                    if row.user_tagged_at is not None: m_c += 1
+                    if row.autotagged_at is not None:  a_c += 1
+                    if row.captioned_at  is not None:  c_c += 1
+                    else:                              uncap += 1
+                totals[sub] = n
+                if uncaptioned_only:
+                    visibles[sub] = uncap
+                if n > 0:
+                    chip = state_chip.format_aggregate_chip(
+                        m_all=(m_c == n), m_some=(m_c > 0),
+                        a_all=(a_c == n), a_some=(a_c > 0),
+                        c_all=(c_c == n), c_some=(c_c > 0),
+                    )
+                    chips[sub] = chip
+                    tooltips[sub] = state_chip.chip_tooltip(
+                        chip, aggregate=True,
+                    )
+                else:
+                    chips[sub] = None
+        finally:
+            session.close()
+        if uncaptioned_only:
+            self.view.set_subdir_counts(totals, visible_counts=visibles)
+        else:
+            self.view.set_subdir_counts(totals)
+        if hasattr(self.view, "set_subdir_chips"):
+            self.view.set_subdir_chips(chips, tooltips=tooltips)
+
+    def _uncaptioned_paths_in_subdir(self, session, subdir_path) -> set[str]:
+        """Return absolute paths of every image file in `subdir_path`
+        the DB reports as NOT captioned. Hash failures conservatively
+        count as uncaptioned (re-captioning a file we couldn't hash is
+        safer than silently skipping it). Shared by `_refresh_subdir_counts`
+        and `GeminiBatchWorkflow._find_uncaptioned_images` so the count
+        the user sees matches what gets uploaded."""
+        from src.repositories import image_record_repo, image_state_repo
+        from src.utils.image_hash import image_hash
+        from src.utils.config import IMAGE_EXTENSIONS
+        out: set[str] = set()
+        try:
+            for f in subdir_path.iterdir():
+                if not f.is_file() or f.suffix.lower() not in IMAGE_EXTENSIONS:
+                    continue
+                try:
+                    h = image_hash(f)
+                except Exception:
+                    out.add(str(f))
+                    continue
+                rec = image_record_repo.get_by_hash(session, h)
+                if rec is None or not image_state_repo.is_captioned(
+                    session, rec.id,
+                ):
+                    out.add(str(f))
+        except OSError:
+            pass
+        return out
 
     def _refresh_captioned_highlight(self):
         """Compute which loaded subdirs have ALL images captioned (according
@@ -233,6 +346,7 @@ class BulkCaptionerController(QObject):
             True,  # merge_captions
             self.view.is_delete_on_completion(),
             self.view.is_fallback_only(),
+            uncaptioned_only=self.view.is_only_uncaptioned(),
         )
         self._worker.log_signal.connect(self.view.append_log)
         self._worker.progress_signal.connect(self.view.set_progress)

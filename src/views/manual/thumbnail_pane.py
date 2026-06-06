@@ -1,15 +1,16 @@
 import json
 
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QListView, QAbstractItemView, QMenu
-from PyQt6.QtCore import Qt, pyqtSignal, QAbstractListModel, QModelIndex, QMimeData, QPoint
+from PyQt6.QtCore import Qt, pyqtSignal, QAbstractListModel, QEvent, QModelIndex, QMimeData, QPoint
 from PyQt6.QtGui import QPixmap, QImageReader, QKeyEvent, QDrag, QPainter, QColor, QFont
 
 from .thumbnail_delegate import (
     ThumbnailDelegate, ThumbnailRole, FilenameRole,
-    PreviewRole, SubdirectoryRole, ShowSubdirRole, HasUnmatchedRole,
-    ReviewedRole, THUMBNAIL_SIZE,
+    PreviewRole, SubdirectoryRole, ShowSubdirRole,
+    ReviewedRole, StateChipRole, THUMBNAIL_SIZE,
 )
 from src.models.caption_item import CaptionItem
+from src.utils.state_chip import format_image_chip
 
 
 # MIME type used to carry a list of source row indices when dragging
@@ -91,16 +92,55 @@ class _ThumbnailListView(QListView):
 class ThumbnailListModel(QAbstractListModel):
     def __init__(self):
         super().__init__()
+        # `_items` is the full set of displayed images (one dict per
+        # CaptionItem in the current `_displayed_items` slice). `_visible`
+        # is a list of source-row indices that pass the active filter —
+        # rowCount / data / mimeData / selection are mapped through it.
+        # When no filter is active, `_visible == list(range(len(_items)))`.
         self._items: list[dict] = []
+        self._visible: list[int] = []
+        self._predicate = None
         self.show_subdirectory = False
 
+    def _recompute_visible(self):
+        if self._predicate is None:
+            self._visible = list(range(len(self._items)))
+            return
+        self._visible = [
+            i for i, it in enumerate(self._items)
+            if self._predicate(it.get("_caption_item"))
+        ]
+
+    def visible_to_source(self, visible_row: int) -> int:
+        """Map a visible (UI) row to a source row in `_items`. Used by
+        external callers (selection, drag) that receive `QModelIndex.row()`
+        and need to translate back to source-index semantics."""
+        if 0 <= visible_row < len(self._visible):
+            return self._visible[visible_row]
+        return -1
+
+    def source_to_visible(self, source_row: int) -> int:
+        """Inverse of visible_to_source. Returns -1 when the source row
+        is currently filtered out."""
+        try:
+            return self._visible.index(source_row)
+        except ValueError:
+            return -1
+
+    def apply_filter(self, predicate):
+        """`predicate(caption_item) -> bool`. Pass `None` to clear."""
+        self._predicate = predicate
+        self.beginResetModel()
+        self._recompute_visible()
+        self.endResetModel()
+
     def rowCount(self, parent=QModelIndex()):
-        return len(self._items)
+        return len(self._visible)
 
     def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or index.row() >= len(self._items):
+        if not index.isValid() or index.row() >= len(self._visible):
             return None
-        item = self._items[index.row()]
+        item = self._items[self._visible[index.row()]]
         if role == ThumbnailRole:
             if item[ThumbnailRole] is None:
                 reader = QImageReader(item["_image_path"])
@@ -121,11 +161,19 @@ class ThumbnailListModel(QAbstractListModel):
             return item.get(SubdirectoryRole)
         if role == ShowSubdirRole:
             return self.show_subdirectory
-        if role == HasUnmatchedRole:
-            return bool(item.get(HasUnmatchedRole, False))
+        if role == StateChipRole:
+            return item.get(StateChipRole)
         if role == ReviewedRole:
             return bool(item.get(ReviewedRole, False))
         return None
+
+    @staticmethod
+    def _chip_for(ci: CaptionItem):
+        return format_image_chip(
+            manually_tagged=ci.is_user_tagged,
+            autotagged=ci.is_autotagged,
+            captioned=ci.is_captioned,
+        )
 
     def set_items(self, items: list[CaptionItem]):
         self.beginResetModel()
@@ -134,31 +182,43 @@ class ThumbnailListModel(QAbstractListModel):
             self._items.append({
                 ThumbnailRole: None,
                 "_image_path": str(ci.image_path),
+                "_caption_item": ci,  # so apply_filter can re-read flags
                 FilenameRole: ci.name,
                 PreviewRole: ci.thumbnail_preview,
                 SubdirectoryRole: ci.subdirectory,
-                HasUnmatchedRole: bool(ci.unmatched_autotags),
+                StateChipRole: self._chip_for(ci),
                 ReviewedRole: False,
             })
+        self._recompute_visible()
         self.endResetModel()
+
+    def _emit_for_source(self, source_index: int, roles: list):
+        vis = self.source_to_visible(source_index)
+        if vis < 0:
+            return
+        model_index = self.index(vis, 0)
+        self.dataChanged.emit(model_index, model_index, roles)
 
     def update_preview(self, index: int, text: str):
         if 0 <= index < len(self._items):
             self._items[index][PreviewRole] = text
-            model_index = self.index(index, 0)
-            self.dataChanged.emit(model_index, model_index, [PreviewRole])
+            self._emit_for_source(index, [PreviewRole])
 
-    def set_unmatched(self, index: int, has_unmatched: bool):
+    def refresh_state_chip(self, index: int):
+        """Re-read the captioned/autotagged/manually-tagged flags from
+        the underlying CaptionItem and push a fresh chip. Called when
+        the active item changes state (e.g. a manual tag is added)."""
         if 0 <= index < len(self._items):
-            self._items[index][HasUnmatchedRole] = bool(has_unmatched)
-            model_index = self.index(index, 0)
-            self.dataChanged.emit(model_index, model_index, [HasUnmatchedRole])
+            ci = self._items[index].get("_caption_item")
+            if ci is None:
+                return
+            self._items[index][StateChipRole] = self._chip_for(ci)
+            self._emit_for_source(index, [StateChipRole])
 
     def set_reviewed(self, index: int, reviewed: bool):
         if 0 <= index < len(self._items):
             self._items[index][ReviewedRole] = bool(reviewed)
-            model_index = self.index(index, 0)
-            self.dataChanged.emit(model_index, model_index, [ReviewedRole])
+            self._emit_for_source(index, [ReviewedRole])
 
     def set_all_reviewed(self, by_index: dict[int, bool]):
         """Batch update used after directory load / dataset-wide refresh."""
@@ -167,14 +227,18 @@ class ThumbnailListModel(QAbstractListModel):
         for idx, val in by_index.items():
             if 0 <= idx < len(self._items):
                 self._items[idx][ReviewedRole] = bool(val)
-        top = self.index(0, 0)
-        bot = self.index(self.rowCount() - 1, 0)
-        self.dataChanged.emit(top, bot, [ReviewedRole])
+        if self.rowCount() > 0:
+            top = self.index(0, 0)
+            bot = self.index(self.rowCount() - 1, 0)
+            self.dataChanged.emit(top, bot, [ReviewedRole])
 
     def any_unmatched_among(self, indices: list[int]) -> bool:
+        """True if any selected image has unmatched autotag candidates.
+        Drives the right-click "Delete all unmatched tags" menu entry."""
         for idx in indices:
             if 0 <= idx < len(self._items):
-                if self._items[idx].get(HasUnmatchedRole):
+                ci = self._items[idx].get("_caption_item")
+                if ci is not None and ci._unmatched_autotags:
                     return True
         return False
 
@@ -197,7 +261,14 @@ class ThumbnailListModel(QAbstractListModel):
         return [THUMBNAIL_MIME]
 
     def mimeData(self, indexes):
-        rows = sorted({i.row() for i in indexes if i.isValid()})
+        # QModelIndex.row() is the visible row — translate back to
+        # source-row indices so drop targets continue to see the same
+        # `displayed_items` indices they always did, regardless of
+        # whether the View filter is hiding rows.
+        rows = sorted({
+            self.visible_to_source(i.row()) for i in indexes if i.isValid()
+        })
+        rows = [r for r in rows if r >= 0]
         md = QMimeData()
         md.setData(THUMBNAIL_MIME, json.dumps(rows).encode("utf-8"))
         return md
@@ -212,6 +283,10 @@ class ThumbnailPane(QWidget):
     # eligible (no auto event has happened on them).
     mark_reviewed_requested = pyqtSignal(list)
     mark_unreviewed_requested = pyqtSignal(list)
+    # Cross-pane focus: emitted when the user hits Right while the
+    # thumbnail list has focus — the manual controller routes it to
+    # caption_pane.tag_list.setFocus().
+    focus_tag_list_requested = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -240,6 +315,7 @@ class ThumbnailPane(QWidget):
         self.list_view.setDefaultDropAction(Qt.DropAction.MoveAction)
 
         self.list_view.selectionModel().selectionChanged.connect(self._on_selection_changed)
+        self.list_view.installEventFilter(self)
         layout.addWidget(self.list_view)
 
     def keyPressEvent(self, event: QKeyEvent):
@@ -251,7 +327,42 @@ class ThumbnailPane(QWidget):
         if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up):
             self._move_selection(+1 if event.key() == Qt.Key.Key_Down else -1)
             return
+        if event.key() == Qt.Key.Key_Right:
+            self.focus_tag_list_requested.emit()
+            return
         super().keyPressEvent(event)
+
+    def eventFilter(self, obj, event):
+        """Catch X (next) / Z (previous) on list_view before QListView's
+        keyboard-search consumes them. Only fires when exactly one
+        thumbnail is selected. Modifier-less only; Ctrl+X / Ctrl+Z fall
+        through. Z/X are adjacent on the keyboard so the user can drive
+        navigation one-handed alongside A/D/W."""
+        if obj is self.list_view and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_X, Qt.Key.Key_Z):
+                mods = event.modifiers()
+                no_mods = (
+                    mods == Qt.KeyboardModifier.NoModifier
+                    or mods == Qt.KeyboardModifier.KeypadModifier
+                )
+                if no_mods:
+                    self.advance_if_single_selected(
+                        +1 if key == Qt.Key.Key_X else -1,
+                    )
+                    return True
+        return super().eventFilter(obj, event)
+
+    def advance_if_single_selected(self, delta: int) -> bool:
+        """Move the thumbnail selection by `delta` only when exactly one
+        thumbnail is currently selected. No-op (returns False) on multi-
+        or zero-select. Called from the local N/P event filter and from
+        the controller when the user hits N/P with focus in the tag
+        list."""
+        if len(self.get_selected_indices()) != 1:
+            return False
+        self._move_selection(delta)
+        return True
 
     def _move_selection(self, delta: int):
         """Move the thumbnail selection by `delta` (+1 / -1). Clamps to
@@ -314,17 +425,30 @@ class ThumbnailPane(QWidget):
             self.mark_unreviewed_requested.emit(indices)
 
     def _on_selection_changed(self):
-        indices = [idx.row() for idx in self.list_view.selectionModel().selectedIndexes()]
-        indices.sort()
+        indices = sorted({
+            self._model.visible_to_source(idx.row())
+            for idx in self.list_view.selectionModel().selectedIndexes()
+        })
+        indices = [i for i in indices if i >= 0]
         self.selection_changed.emit(indices)
 
     def set_items(self, items: list[CaptionItem]):
         self._model.set_items(items)
 
+    def apply_filter(self, predicate):
+        """Restrict visible rows to those for which `predicate(caption_item)`
+        is True. Pass `None` to show everything."""
+        self._model.apply_filter(predicate)
+
     def get_selected_indices(self) -> list[int]:
-        indices = [idx.row() for idx in self.list_view.selectionModel().selectedIndexes()]
-        indices.sort()
-        return indices
+        """Return source-row indices (positions in the controller's
+        `_displayed_items`) so callers don't need to know the visible
+        filter is hiding rows."""
+        indices = sorted({
+            self._model.visible_to_source(idx.row())
+            for idx in self.list_view.selectionModel().selectedIndexes()
+        })
+        return [i for i in indices if i >= 0]
 
     def set_search_mode(self, active: bool):
         self._model.show_subdirectory = active
@@ -333,8 +457,9 @@ class ThumbnailPane(QWidget):
     def update_preview(self, index: int, text: str):
         self._model.update_preview(index, text)
 
-    def set_unmatched(self, index: int, has_unmatched: bool):
-        self._model.set_unmatched(index, has_unmatched)
+    def refresh_state_chip(self, index: int):
+        """Re-read the active item's chip flags and push a fresh chip."""
+        self._model.refresh_state_chip(index)
 
     def set_reviewed(self, index: int, reviewed: bool):
         self._model.set_reviewed(index, reviewed)
@@ -343,9 +468,7 @@ class ThumbnailPane(QWidget):
         self._model.set_all_reviewed(by_index)
 
     def set_highlight_color(self, color):
+        # Retained as a stable API hook even though the per-thumbnail
+        # `✱` it powered is gone. The subdir pane's red foreground
+        # still tracks this color via its own setter.
         self._delegate.set_highlight_color(color)
-        # Re-paint visible rows so the new color takes effect immediately.
-        if self._model.rowCount() > 0:
-            top = self._model.index(0, 0)
-            bot = self._model.index(self._model.rowCount() - 1, 0)
-            self._model.dataChanged.emit(top, bot, [HasUnmatchedRole])

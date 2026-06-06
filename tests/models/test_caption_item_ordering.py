@@ -62,16 +62,16 @@ def test_dedup_within_matched_keeps_highest(qapp, tmp_path):
     assert item.tags == ["foo"]
 
 
-def test_add_user_tag_after_tagger_appends_to_user_section(qapp, tmp_path):
-    """Adding a manual tag after a tagger run puts it BEFORE the autotag
-    section so user tags stay grouped together at the top."""
+def test_add_user_tag_after_tagger_appends_at_end(qapp, tmp_path):
+    """Adding a manual tag after a tagger run appends at the end of the
+    writeable run (the custom-ordering refactor — no bucket grouping)."""
     item = _make_item(tmp_path, "first, A caption.")
     item.replace_autotag_section(
         matched_with_conf=[("auto_x", 0.9)], unmatched_with_conf=[],
     )
     assert item.tags == ["first", "auto_x"]
     item.add_tag("manual_after")
-    assert item.tags == ["first", "manual_after", "auto_x"]
+    assert item.tags == ["first", "auto_x", "manual_after"]
 
 
 def test_remove_tag_in_autotag_section(qapp, tmp_path):
@@ -107,21 +107,24 @@ def test_rename_tag_preserves_origin_and_confidence(qapp, tmp_path):
     assert meta["u"] == ("user", None)
 
 
-def test_reorder_collapses_to_user(qapp, tmp_path):
-    """Drag-reorder breaks the user-then-autotag invariant by design — once
-    the user is explicitly reordering, autotag origin/confidence is lost."""
+def test_reorder_preserves_state(qapp, tmp_path):
+    """Drag-reorder updates position only; per-row state is preserved
+    (custom-ordering refactor — TagInstance survives the swap)."""
     item = _make_item(tmp_path, "u, A caption.")
     item.replace_autotag_section(
         matched_with_conf=[("a1", 0.9), ("a2", 0.7)], unmatched_with_conf=[],
     )
+    assert item.tags == ["u", "a1", "a2"]
     # Move 'a2' (index 2) before 'a1' (index 1).
     item.reorder_tag(2, 1)
     assert item.tags == ["u", "a2", "a1"]
-    # All entries now classified as user.
+    # State and confidence per row are preserved across the reorder.
     meta = item.tag_metadata()
-    assert meta == {"u": ("user", None),
-                    "a1": ("user", None),
-                    "a2": ("user", None)}
+    assert meta == {
+        "u": ("user", None),
+        "a1": ("autotag-harmonized", 0.9),
+        "a2": ("autotag-harmonized", 0.7),
+    }
 
 
 def test_set_unmatched_autotags_sorts_desc(qapp, tmp_path):

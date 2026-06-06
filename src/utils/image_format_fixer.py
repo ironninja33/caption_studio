@@ -395,7 +395,7 @@ def move_db_record(old_hash: Optional[str], new_hash: Optional[str],
         from src.db.engine import get_session_factory
         from src.db.schema import (
             ImageRecord, ImageTag, ImageCaptionCurrent, ImageCaptionRevision,
-            ImageTagRevision, ImageUnmatchedAutotag, ImageProcessingState,
+            ImageTagRevision, ImageProcessingState,
         )
         from src.repositories import image_record_repo
     except Exception:
@@ -405,8 +405,6 @@ def move_db_record(old_hash: Optional[str], new_hash: Optional[str],
     try:
         old_rec = image_record_repo.get_by_hash(session, old_hash)
         if old_rec is None:
-            # No prior record → nothing to move. The new file gets a fresh
-            # image_record from the normal directory-load reconcile.
             return
         new_rec = image_record_repo.get_by_hash(session, new_hash)
         if new_rec is None:
@@ -416,10 +414,9 @@ def move_db_record(old_hash: Optional[str], new_hash: Optional[str],
         if new_rec.id == old_rec.id:
             return
 
-        # Re-key every child table to the new image_id.
         for table in (
             ImageTag, ImageCaptionCurrent, ImageCaptionRevision,
-            ImageTagRevision, ImageUnmatchedAutotag, ImageProcessingState,
+            ImageTagRevision, ImageProcessingState,
         ):
             session.query(table).filter_by(image_id=old_rec.id).update(
                 {"image_id": new_rec.id}, synchronize_session=False,

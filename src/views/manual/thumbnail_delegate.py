@@ -2,30 +2,34 @@ from PyQt6.QtWidgets import QStyledItemDelegate, QStyle
 from PyQt6.QtCore import Qt, QSize, QModelIndex, QRect
 from PyQt6.QtGui import QPainter, QFont, QFontMetrics, QPixmap, QColor
 
+from src.utils.state_chip import SlotColor, StateChip
+
+
 ThumbnailRole = Qt.ItemDataRole.UserRole + 1
 FilenameRole = Qt.ItemDataRole.UserRole + 2
 PreviewRole = Qt.ItemDataRole.UserRole + 3
 SubdirectoryRole = Qt.ItemDataRole.UserRole + 4
 ShowSubdirRole = Qt.ItemDataRole.UserRole + 5
-HasUnmatchedRole = Qt.ItemDataRole.UserRole + 6
 # True when the user has manually reviewed this image AFTER its most
 # recent autotag / autocaption event. A fresh auto event "expires" the
 # review and the badge disappears until the user looks at it again for
 # the dwell threshold.
 ReviewedRole = Qt.ItemDataRole.UserRole + 7
+# Per-image [MAC] state chip — a `StateChip` instance from
+# `src.utils.state_chip`, or None to omit. Painted in a fixed-width
+# left column so long filenames elide to the right without pushing the
+# chip off-screen. See docs/plans/claude_state_indicators.md.
+StateChipRole = Qt.ItemDataRole.UserRole + 8
 
 THUMBNAIL_SIZE = 120
 PADDING = 4
 TEXT_HEIGHT = 16
 
 # Default — overridable via `ThumbnailDelegate.set_highlight_color()` from the
-# controller so it tracks `AppSettings.unmatched_highlight_color`.
+# controller so it tracks `AppSettings.unmatched_highlight_color`. Retained as
+# a settable hook even though the `✱` marker it powered is gone; downstream
+# code (subdir red foreground) still uses the same value.
 DEFAULT_HIGHLIGHT_COLOR = QColor("#B71C1C")
-
-# Asterisk prefix for filenames whose CaptionItem currently has unmatched
-# autotag rows. Painted in the highlight color; the filename itself stays in
-# the normal theme foreground so it remains readable.
-ASTERISK = "✱"
 
 # Reviewed-state badge: small filled circle with a checkmark, painted
 # in the bottom-right of the thumbnail. Green by convention (parallel
@@ -33,6 +37,24 @@ ASTERISK = "✱"
 # setting yet because the badge is small and overlays the thumbnail.
 REVIEWED_BADGE_COLOR = QColor("#2E7D32")
 REVIEWED_BADGE_RADIUS = 9
+
+# Per-slot colors for the [MAC] chip on a thumbnail. Re-uses the green
+# from the reviewed badge / captioned subdir highlight so the palette
+# stays consistent across the UI. `PARTIAL` is shown for aggregate
+# chips only; single-image chips never render lowercase, but the
+# colour table is shared for future-proofing.
+CHIP_PRESENT_COLOR = QColor("#2E7D32")
+CHIP_PARTIAL_COLOR = QColor("#7CB342")
+CHIP_ABSENT_COLOR  = QColor("#7A7A7A")
+CHIP_BRACKET_COLOR = QColor("#7A7A7A")
+
+
+def _slot_color(c: SlotColor) -> QColor:
+    if c == SlotColor.PRESENT:
+        return CHIP_PRESENT_COLOR
+    if c == SlotColor.PARTIAL:
+        return CHIP_PARTIAL_COLOR
+    return CHIP_ABSENT_COLOR
 
 
 class ThumbnailDelegate(QStyledItemDelegate):
@@ -64,6 +86,42 @@ class ThumbnailDelegate(QStyledItemDelegate):
             Qt.AlignmentFlag.AlignCenter, "✓",
         )
         painter.restore()
+
+    def _draw_state_chip(
+        self, painter: QPainter, rect: QRect, chip: StateChip,
+    ) -> int:
+        """Paint the `[MAC]` chip into `rect`, walking each character
+        and switching pen colour per slot so dashes look unset and
+        letters look set. Returns the width painted so the filename
+        can begin immediately to the right."""
+        painter.save()
+        mono = QFont("monospace")
+        mono.setBold(True)
+        mono.setPointSize(max(option_point(painter), 8))
+        painter.setFont(mono)
+        fm = QFontMetrics(mono)
+        x = rect.x()
+        y = rect.y()
+        h = rect.height()
+        sequence = (
+            ("[", CHIP_BRACKET_COLOR),
+            (chip.m, _slot_color(chip.slot_colors[0])),
+            (chip.a, _slot_color(chip.slot_colors[1])),
+            (chip.c, _slot_color(chip.slot_colors[2])),
+            ("]", CHIP_BRACKET_COLOR),
+        )
+        total = 0
+        for char, color in sequence:
+            w = fm.horizontalAdvance(char)
+            painter.setPen(color)
+            painter.drawText(
+                QRect(x + total, y, w, h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                char,
+            )
+            total += w
+        painter.restore()
+        return total
 
     def sizeHint(self, option, index: QModelIndex) -> QSize:
         lines = 2  # filename + preview
@@ -103,42 +161,29 @@ class ThumbnailDelegate(QStyledItemDelegate):
                 )
         y += THUMBNAIL_SIZE + PADDING
 
-        # Filename (bold, elided). Prepend a colored asterisk if this image
-        # has unmatched autotag rows so the indicator is visible even when
-        # the item is not selected.
+        # Filename line: chip on the LEFT (fixed column so long filenames
+        # elide to the right), filename to the right of the chip.
         filename = index.data(FilenameRole) or ""
         bold_font = QFont(option.font)
         bold_font.setBold(True)
         painter.setFont(bold_font)
         fm = QFontMetrics(bold_font)
-        has_unmatched = bool(index.data(HasUnmatchedRole))
-        if has_unmatched:
-            ast_text = ASTERISK + " "
-            ast_width = fm.horizontalAdvance(ast_text)
-            elided = fm.elidedText(
-                filename, Qt.TextElideMode.ElideRight,
-                max(0, item_width - ast_width),
-            )
-            total_width = ast_width + fm.horizontalAdvance(elided)
-            start_x = x + max(0, (item_width - total_width) // 2)
-            painter.setPen(self._highlight_color)
-            painter.drawText(
-                QRect(start_x, y, ast_width, TEXT_HEIGHT),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                ast_text,
-            )
-            painter.setPen(option.palette.text().color())
-            painter.drawText(
-                QRect(start_x + ast_width, y, item_width - ast_width, TEXT_HEIGHT),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                elided,
-            )
-        else:
-            elided = fm.elidedText(filename, Qt.TextElideMode.ElideRight, item_width)
-            painter.drawText(
-                QRect(x, y, item_width, TEXT_HEIGHT),
-                Qt.AlignmentFlag.AlignCenter, elided,
-            )
+        chip = index.data(StateChipRole)
+        chip_width = 0
+        if isinstance(chip, StateChip):
+            chip_rect = QRect(x, y, item_width, TEXT_HEIGHT)
+            chip_width = self._draw_state_chip(painter, chip_rect, chip)
+            chip_width += PADDING  # gap between chip and filename
+        elided = fm.elidedText(
+            filename, Qt.TextElideMode.ElideRight,
+            max(0, item_width - chip_width),
+        )
+        painter.setPen(option.palette.text().color())
+        painter.drawText(
+            QRect(x + chip_width, y, item_width - chip_width, TEXT_HEIGHT),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
         y += TEXT_HEIGHT
 
         # Subdirectory (italic gray, conditional)
@@ -165,3 +210,9 @@ class ThumbnailDelegate(QStyledItemDelegate):
         painter.drawText(QRect(x, y, item_width, TEXT_HEIGHT), Qt.AlignmentFlag.AlignCenter, elided_prev)
 
         painter.restore()
+
+
+def option_point(painter: QPainter) -> int:
+    """Helper: current font point size, or a sensible default."""
+    ps = painter.font().pointSize()
+    return ps if ps > 0 else 9

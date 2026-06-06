@@ -23,7 +23,10 @@ from src.models.image_collection import ImageCollectionModel
 from src.models.settings import AppSettings
 from src.models.tag_vocabulary import TagVocabulary
 from src.views.manual.manual_view import ManualCaptionerView
-from src.views.manual.caption_pane import ROLE_IS_UNMATCHED, ROLE_RAW_TAG
+from src.views.manual.caption_pane import ROLE_STATE, ROLE_RAW_TAG
+
+# Back-compat aliases for tests written against the old role constants.
+ROLE_IS_UNMATCHED = ROLE_STATE  # tests that checked .data(ROLE_IS_UNMATCHED) for truthiness still work because state='unmatched' is truthy
 from src.controllers.manual_controller import ManualCaptionerController
 
 
@@ -71,7 +74,9 @@ def _unmatched_rows(view) -> set[str]:
     lst = view.caption_pane.tag_list
     for i in range(lst.count()):
         item = lst.item(i)
-        if item.data(ROLE_IS_UNMATCHED):
+        # ROLE_IS_UNMATCHED is now an alias for ROLE_STATE — filter to
+        # only rows whose state is literally 'unmatched'.
+        if item.data(ROLE_IS_UNMATCHED) == "unmatched":
             out.add(item.data(ROLE_RAW_TAG) or "")
     return out
 
@@ -108,9 +113,9 @@ def test_single_image_unmatched_survives_navigation(controller, qapp):
 
 
 def test_single_image_unmatched_persisted_to_db(controller, qapp):
-    """The display fix doesn't break the DB persistence — both still work."""
+    """Phase 5 — unmatched persists in image_tag.state='unmatched'."""
     from src.db.engine import get_session_factory
-    from src.db.schema import ImageUnmatchedAutotag
+    from src.db.schema import ImageTag
 
     ctrl, view, cm = controller
     item = cm.get_all_items_flat()[0]
@@ -123,8 +128,9 @@ def test_single_image_unmatched_persisted_to_db(controller, qapp):
     session = get_session_factory()()
     try:
         raws = {
-            r.raw_tag for r in session.query(ImageUnmatchedAutotag).filter_by(
-                image_id=item.record_id
+            (r.raw_tag or r.tag_text)
+            for r in session.query(ImageTag).filter_by(
+                image_id=item.record_id, state="unmatched",
             ).all()
         }
         assert raws == {"foo", "bar"}

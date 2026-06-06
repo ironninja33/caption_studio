@@ -97,7 +97,46 @@ class GeminiBatchWorkflow:
 
         return fallback_paths
 
-    def run(self, input_dirs, output_root, prompts, resume_file=None, job_dir="./jobs", merge_captions=True, delete_on_completion=False, fallback_only=False):
+    def _find_uncaptioned_images(self, input_dirs) -> set[str]:
+        """Return absolute paths of images that the DB reports as
+        uncaptioned (no `image_record` row, or `image_processing_state.captioned_at`
+        is NULL). Hash failure → include (re-captioning is safer than
+        silently dropping). If the DB layer can't be imported, the filter
+        becomes a no-op and every image file is returned."""
+        try:
+            from src.db.engine import get_session_factory
+            from src.repositories import image_record_repo, image_state_repo
+            from src.utils.image_hash import image_hash
+        except Exception:
+            out: set[str] = set()
+            for input_dir in input_dirs:
+                for f in Path(input_dir).iterdir():
+                    if f.suffix.lower() in IMAGE_EXTENSIONS:
+                        out.add(str(f))
+            return out
+
+        session = get_session_factory()()
+        out = set()
+        try:
+            for input_dir in input_dirs:
+                for f in Path(input_dir).iterdir():
+                    if f.suffix.lower() not in IMAGE_EXTENSIONS:
+                        continue
+                    try:
+                        h = image_hash(f)
+                    except Exception:
+                        out.add(str(f))
+                        continue
+                    rec = image_record_repo.get_by_hash(session, h)
+                    if rec is None or not image_state_repo.is_captioned(
+                        session, rec.id,
+                    ):
+                        out.add(str(f))
+        finally:
+            session.close()
+        return out
+
+    def run(self, input_dirs, output_root, prompts, resume_file=None, job_dir="./jobs", merge_captions=True, delete_on_completion=False, fallback_only=False, uncaptioned_only=False):
         if not os.path.exists(job_dir):
             os.makedirs(job_dir)
 
@@ -162,13 +201,24 @@ class GeminiBatchWorkflow:
                 return
 
             file_whitelist = None
+            filters: list[set[str]] = []
             if fallback_only:
                 fallback_paths = self._find_fallback_images(input_dirs, output_root)
                 self.log(f"Found {len(fallback_paths)} images with fallback/missing captions")
-                if not fallback_paths:
-                    self.log("No fallback images found")
+                filters.append(fallback_paths)
+            if uncaptioned_only:
+                uncaptioned_paths = self._find_uncaptioned_images(input_dirs)
+                self.log(f"Found {len(uncaptioned_paths)} uncaptioned images")
+                filters.append(uncaptioned_paths)
+            if filters:
+                file_whitelist = set.intersection(*filters)
+                self.log(
+                    f"{len(file_whitelist)} images survive the filter(s); "
+                    "uploading those."
+                )
+                if not file_whitelist:
+                    self.log("No images to caption after filtering.")
                     return
-                file_whitelist = fallback_paths
 
             self.log(f"Processing {len(input_dirs)} directories.")
             uploaded_files = self.handler.upload_files_from_directories(input_dirs, output_root, progress_callback=self.progress_callback, file_whitelist=file_whitelist)

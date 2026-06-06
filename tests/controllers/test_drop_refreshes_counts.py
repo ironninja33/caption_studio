@@ -66,14 +66,19 @@ def controller(qapp, tmp_path, monkeypatch):
 
 
 def _subdir_count_in_pane(view, name: str) -> int | None:
-    """Read the count parenthesized at the end of the displayed text."""
+    """Read the count parenthesized in the displayed text. After the
+    state-indicators change the row reads `"name  (N)  [MAC]"` (or
+    `"name  (visible / total)  [MAC]"` under an active filter); the
+    count parens are no longer at the very end, so parse the first
+    `(...)` group instead."""
+    import re
     pane = view.subdirectory_pane
     for i in range(pane.dir_list.count()):
         item = pane.dir_list.item(i)
         if pane._name_of(item) == name:
-            text = item.text()  # "name  (N)"
-            if "(" in text and text.endswith(")"):
-                return int(text.rsplit("(", 1)[1].rstrip(")"))
+            m = re.search(r"\((\d+)(?:\s*/\s*\d+)?\)", item.text())
+            if m:
+                return int(m.group(1))
     return None
 
 

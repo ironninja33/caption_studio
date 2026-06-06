@@ -67,7 +67,15 @@ class ImageCollectionModel(QObject):
         self.load_subdirectory(path, name)
         return self.select_subdirectory(name)
 
-    def search(self, regex_pattern: str, restrict_to_subdirectory: bool = False) -> list[CaptionItem]:
+    def search(
+        self,
+        regex_pattern: str,
+        restrict_to_subdirectory: bool = False,
+        *,
+        search_writeable: bool = True,
+        search_non_writeable: bool = True,
+        search_captions: bool = True,
+    ) -> list[CaptionItem]:
         regex = re.compile(regex_pattern, re.IGNORECASE)
 
         if restrict_to_subdirectory and self._active_subdirectory:
@@ -75,7 +83,14 @@ class ImageCollectionModel(QObject):
         else:
             pool = self.get_all_items_flat()
 
-        self._displayed_items = [item for item in pool if regex.search(item.raw_text)]
+        self._displayed_items = [
+            item for item in pool
+            if regex.search(item.search_text_for(
+                writeable=search_writeable,
+                non_writeable=search_non_writeable,
+                captions=search_captions,
+            ))
+        ]
         self._active_query = regex_pattern
         if not restrict_to_subdirectory:
             self._active_subdirectory = None

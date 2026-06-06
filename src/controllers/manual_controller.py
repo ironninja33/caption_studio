@@ -1,7 +1,7 @@
 import os
 import re
 
-from PyQt6.QtWidgets import QMessageBox, QProgressDialog
+from PyQt6.QtWidgets import QMessageBox, QProgressDialog, QApplication
 from PyQt6.QtCore import Qt, QTimer
 
 from src.models.settings import AppSettings
@@ -62,6 +62,17 @@ class ManualCaptionerController:
         # changes. The cache is populated lazily on first lookup.
         self._suggestion_cache: dict[str, tuple[str, float] | None] = {}
         self._user_tag_names_cache: list[str] | None = None
+        self._manual_tag_names_cache: list[str] | None = None
+        self._ia_tag_names_cache: list[str] | None = None
+        self._previously_ia_raws_cache: set[str] | None = None
+
+        # View-menu filter state. All-True = show everything (no
+        # narrowing). Each flag means "show images with this attribute";
+        # an unchecked box hides matching images. `on_view_filter_changed`
+        # is called from the AppController whenever the View menu toggles.
+        self._view_filter_show_manual = True
+        self._view_filter_show_auto = True
+        self._view_filter_show_capt = True
 
         # Review dwell tracking. A single QTimer owned by this controller
         # is restarted on every selection change; the timeout slot reads
@@ -87,8 +98,25 @@ class ManualCaptionerController:
             self.settings_controller.highlight_color_changed.connect(
                 lambda _c: self._apply_highlight_color()
             )
+            # Mirror the passthrough-block color setting into the pane.
+            if hasattr(self.settings_controller, "passthrough_block_color_changed"):
+                self.settings_controller.passthrough_block_color_changed.connect(
+                    lambda _c: self._apply_highlight_color()
+                )
+            # Mirror the individually-accepted color setting into the pane.
+            if hasattr(self.settings_controller,
+                       "individually_accepted_color_changed"):
+                self.settings_controller.individually_accepted_color_changed.connect(
+                    lambda _c: self._apply_highlight_color()
+                )
         self._refresh_model_dropdowns()
         self._apply_highlight_color()
+
+        # Persist subdir-selection + active-image when the app is closing
+        # so the next launch picks up where the user left off.
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.save_session_state)
 
     # ------------------------------------------------------------------
     # Signal wiring
@@ -118,6 +146,20 @@ class ManualCaptionerController:
         self.view.thumbnail_pane.mark_unreviewed_requested.connect(
             self.on_mark_unreviewed_for_images
         )
+        # Cross-pane arrow nav: Right (thumbnails) → tag list; Left (tag
+        # list) → thumbnails. Routed via the controller so the view
+        # widgets don't need direct references to each other.
+        self.view.thumbnail_pane.focus_tag_list_requested.connect(
+            lambda: self.view.caption_pane.tag_list.setFocus()
+        )
+        self.view.caption_pane.focus_thumbnail_pane_requested.connect(
+            lambda: self.view.thumbnail_pane.list_view.setFocus()
+        )
+        # N/P from the tag list advance the active thumbnail (when exactly
+        # one is selected); the thumbnail pane handles its own N/P natively.
+        self.view.caption_pane.advance_image_requested.connect(
+            self.view.thumbnail_pane.advance_if_single_selected
+        )
 
         # Search
         self.view.search_signal.connect(self.on_search)
@@ -125,10 +167,17 @@ class ManualCaptionerController:
 
         # Tags
         self.view.caption_pane.tag_added.connect(self.on_tag_added)
-        self.view.caption_pane.tag_removed.connect(self.on_tag_removed)
         self.view.caption_pane.tag_renamed.connect(self.on_tag_renamed)
         self.view.caption_pane.tag_rename_all.connect(self.on_tag_rename_all)
         self.view.caption_pane.tag_reordered.connect(self.on_tag_reordered)
+        # Unified state-aware action dispatcher (spec §7.7).
+        self.view.caption_pane.tag_action.connect(self.on_tag_action)
+        self.view.caption_pane.tag_multi_action.connect(self.on_tag_multi_action)
+        # Lookups installed on the caption pane for menu construction.
+        self.view.caption_pane.set_name_on_whitelist_lookup(
+            self._is_name_on_whitelist
+        )
+        self.view.caption_pane.set_model_label_lookup(self._model_label_for_id)
 
         # Caption
         self.view.caption_pane.caption_changed.connect(self.on_caption_changed)
@@ -196,31 +245,6 @@ class ManualCaptionerController:
             )
         )
 
-        # Unmatched-tag context menu (Flow A/B/C from §6.5).
-        self.view.caption_pane.unmatched_add_as_is.connect(
-            self.on_unmatched_add_as_is
-        )
-        self.view.caption_pane.unmatched_match_requested.connect(
-            self.on_unmatched_match_requested
-        )
-        self.view.caption_pane.unmatched_deleted.connect(
-            self.on_unmatched_deleted
-        )
-        # T1-B / T1-C / `a`-shortcut additions.
-        self.view.caption_pane.unmatched_match_suggested.connect(
-            self.on_unmatched_match_suggested
-        )
-        self.view.caption_pane.unmatched_ignore_requested.connect(
-            self.on_unmatched_ignore_requested
-        )
-        self.view.caption_pane.unmatched_accept_for_image.connect(
-            self.on_unmatched_accept_for_image
-        )
-        # Synchronous fuzzy-suggestion lookup used by the caption-pane
-        # right-click menu to surface a "Match to '<name>' (suggested)"
-        # top item. Maintained per-tagger-run by `_invalidate_suggestion_cache`.
-        self.view.caption_pane.set_suggestion_lookup(self.lookup_suggestion)
-        self.view.caption_pane.tags_deleted.connect(self.on_tags_deleted)
         # T2-D majority/minority section actions.
         self.view.caption_pane.apply_majority_to_remaining.connect(
             self.on_apply_majority_to_remaining
@@ -233,9 +257,6 @@ class ManualCaptionerController:
         )
         self.view.caption_pane.revert_tags_requested.connect(
             self.on_revert_tags
-        )
-        self.view.caption_pane.delete_user_tag_from_repo.connect(
-            self.on_delete_user_tag_from_repo
         )
 
     # ------------------------------------------------------------------
@@ -251,30 +272,65 @@ class ManualCaptionerController:
         return self._gemini_service
 
     def _apply_highlight_color(self):
-        """Push the user-chosen highlight color into every UI surface that
-        renders the unmatched indicator."""
+        """Push user-chosen colors into every UI surface that renders an
+        autotag indicator. The two colors (unmatched, blocked-passthrough)
+        are pushed together because they share the same render code path."""
         color = self.settings.unmatched_highlight_color
         self.view.caption_pane.set_highlight_color(color)
         self.view.thumbnail_pane.set_highlight_color(color)
         self.view.subdirectory_pane.set_highlight_color(color)
+        self.view.caption_pane.set_passthrough_block_color(
+            self.settings.passthrough_block_color
+        )
+        self.view.caption_pane.set_indiv_accepted_color(
+            self.settings.individually_accepted_color
+        )
         # Repaint the active item so the tag-list color changes immediately.
         if self._primary_index >= 0:
             self._render_active_item()
 
     def _refresh_indicators_for(self, item):
-        """After a tagger run / promote / delete changed `item.unmatched_autotags`,
-        update the thumbnail-pane asterisk + the subdir-pane highlight."""
-        # Thumbnail row.
+        """After a tagger run / promote / delete / manual tag edit /
+        caption edit changed the item's autotag/manual/caption state,
+        push a fresh [MAC] chip into the thumbnail row, recompute the
+        per-subdir aggregate chip for the item's subdir, and refresh
+        the unmatched-row red highlight."""
         displayed = self.collection.get_displayed_items()
         try:
             idx = displayed.index(item)
-            self.view.thumbnail_pane.set_unmatched(
-                idx, bool(item.unmatched_autotags)
-            )
+            self.view.thumbnail_pane.refresh_state_chip(idx)
         except ValueError:
             pass
-        # Subdir-pane highlight.
+        self._refresh_subdir_chip_for_subdir(item.subdirectory)
         self._refresh_subdir_highlights()
+
+    def _refresh_subdir_chip_for_subdir(self, subdir_name: str):
+        """Recompute and push the aggregate `[MAC]` chip for a single
+        subdir. Cheaper than `_refresh_subdir_counts` (no thumbnail
+        model reset, no full-dataset iteration) and what gets called on
+        every per-image state change so the subdir pane stays current."""
+        from src.utils import state_chip
+        items = getattr(self.collection, "_all_items", {}).get(subdir_name)
+        if items is None:
+            return
+        chip = state_chip.aggregate_states(items)
+        tooltip = (
+            state_chip.chip_tooltip(chip, aggregate=True)
+            if chip is not None else None
+        )
+        # When the View-menu filter is narrowing, the visible count for
+        # this subdir might also have shifted (the item's new state may
+        # have moved it in or out of the filter). Recompute it here.
+        predicate = self._view_filter_predicate()
+        visible = None
+        if predicate is not None:
+            visible = sum(1 for it in items if predicate(it))
+        try:
+            self.view.subdirectory_pane.update_subdir_chip(
+                subdir_name, chip, tooltip=tooltip, visible_count=visible,
+            )
+        except AttributeError:
+            pass
 
     def _refresh_subdir_highlights(self):
         """Recompute which subdirs contain images with unmatched autotag rows
@@ -285,15 +341,114 @@ class ManualCaptionerController:
                 subdirs_with_unmatched.add(item.subdirectory)
         self.view.subdirectory_pane.set_unmatched_subdirs(subdirs_with_unmatched)
 
+    # ------------------------------------------------------------------
+    # View-menu filter (Manually tagged / Autotagged / Captioned)
+    # ------------------------------------------------------------------
+
+    def _view_filter_predicate(self):
+        """Return a predicate that accepts a CaptionItem and returns
+        True iff it survives the active filter. Returns None when no
+        filter is active (all-True) so callers can pass it straight to
+        `apply_filter(None)` for a no-op fast path."""
+        show_m = self._view_filter_show_manual
+        show_a = self._view_filter_show_auto
+        show_c = self._view_filter_show_capt
+        if show_m and show_a and show_c:
+            return None
+        def _passes(ci):
+            if ci is None:
+                return True
+            if not show_m and ci.is_user_tagged: return False
+            if not show_a and ci.is_autotagged:  return False
+            if not show_c and ci.is_captioned:   return False
+            return True
+        return _passes
+
+    def on_view_filter_changed(self, show_m: bool, show_a: bool, show_c: bool):
+        """Slot for `MainWindow.view_filter_changed`. Stores the new
+        flags, applies the predicate to the thumbnail model, and
+        refreshes subdir-pane visible counts."""
+        self._view_filter_show_manual = bool(show_m)
+        self._view_filter_show_auto = bool(show_a)
+        self._view_filter_show_capt = bool(show_c)
+        self._apply_view_filter()
+
+    def _apply_view_filter(self):
+        """Push the current predicate to the thumbnail pane and refresh
+        the per-subdir visible counts on the subdir pane. Called both
+        when the filter toggles and after any operation that changes
+        the displayed items list (so the filter sticks across nav)."""
+        predicate = self._view_filter_predicate()
+        try:
+            self.view.thumbnail_pane.apply_filter(predicate)
+        except AttributeError:
+            pass
+        # Subdir visible counts: only push when a filter is narrowing.
+        if predicate is None:
+            try:
+                self.view.subdirectory_pane.set_subdir_counts(
+                    self._collect_subdir_total_counts(),
+                )
+            except AttributeError:
+                pass
+            return
+        visible: dict[str, int] = {}
+        totals:  dict[str, int] = {}
+        for sub, items in getattr(self.collection, "_all_items", {}).items():
+            totals[sub] = len(items)
+            visible[sub] = sum(1 for it in items if predicate(it))
+        try:
+            self.view.subdirectory_pane.set_subdir_counts(
+                totals, visible_counts=visible,
+            )
+        except AttributeError:
+            pass
+
+    def _collect_subdir_total_counts(self) -> dict[str, int]:
+        return {
+            sub: len(items)
+            for sub, items in getattr(self.collection, "_all_items", {}).items()
+        }
+
     def _refresh_subdir_counts(self):
-        """Push the per-subdir image count into the pane. Called after
-        directory load and after any image-add/remove (delete, fix-formats
-        rename, etc.) that changes the in-memory collection."""
-        counts: dict[str, int] = {}
+        """Push the per-subdir image count + the per-subdir aggregate
+        `[MAC]` coverage chip into the pane. Called after directory
+        load and after any image-add/remove (delete, fix-formats
+        rename, etc.) that changes the in-memory collection. When the
+        View-menu filter is narrowing, the counts go out as
+        `(visible / total)`."""
+        from src.utils import state_chip
+        counts:   dict[str, int] = {}
+        chips:    dict[str, object | None] = {}
+        tooltips: dict[str, str] = {}
         # _all_items is keyed by subdir name; len() of each list is the count.
         for sub, items in getattr(self.collection, "_all_items", {}).items():
             counts[sub] = len(items)
-        self.view.subdirectory_pane.set_subdir_counts(counts)
+            chip = state_chip.aggregate_states(items)
+            chips[sub] = chip
+            if chip is not None:
+                tooltips[sub] = state_chip.chip_tooltip(chip, aggregate=True)
+        predicate = self._view_filter_predicate()
+        if predicate is None:
+            self.view.subdirectory_pane.set_subdir_counts(counts)
+        else:
+            visible = {
+                sub: sum(1 for it in items if predicate(it))
+                for sub, items in getattr(
+                    self.collection, "_all_items", {},
+                ).items()
+            }
+            self.view.subdirectory_pane.set_subdir_counts(
+                counts, visible_counts=visible,
+            )
+        self.view.subdirectory_pane.set_subdir_chips(chips, tooltips=tooltips)
+        # And make sure the predicate is pushed to the thumbnail model
+        # — important on the first render after a directory load, when
+        # `_apply_view_filter` ran before the model had any items.
+        try:
+            self.view.thumbnail_pane.apply_filter(predicate)
+        except AttributeError:
+            pass
 
     def _refresh_model_dropdowns(self):
         pane = self.view.model_pane
@@ -381,23 +536,108 @@ class ManualCaptionerController:
             return True
         return False
 
+    def save_session_state(self) -> None:
+        """Persist the manual captioner's session state (selected subdirs
+        + active thumbnail filename) into AppSettings. Called from the
+        QApplication.aboutToQuit hook registered in __init__. Search
+        state is intentionally NOT persisted (per the user's spec)."""
+        try:
+            subdirs = self.view.subdirectory_pane.get_all_selected()
+        except Exception:
+            subdirs = []
+        active_rel: str | None = None
+        try:
+            if self._primary_index >= 0:
+                item = self.collection.get_item(self._primary_index)
+                if item is not None:
+                    # Store "subdir/filename.ext" so identical filenames
+                    # in different subdirs don't collide on restore.
+                    active_rel = f"{item.subdirectory}/{item.image_path.name}"
+        except Exception:
+            active_rel = None
+        self.settings.last_manual_selected_subdirs = subdirs
+        self.settings.last_manual_active_image = active_rel
+        try:
+            self.settings.save()
+        except Exception:
+            pass
+
+    def _restore_session_state(self) -> None:
+        """After a directory load completes, re-apply the saved subdir
+        selection + active thumbnail (best-effort). Anything that no
+        longer exists in the loaded dataset is silently skipped."""
+        all_subdirs = set(self.directory.subdirectories)
+        saved_subdirs = [
+            s for s in self.settings.last_manual_selected_subdirs
+            if s in all_subdirs
+        ]
+        if len(saved_subdirs) > 1:
+            # Multi-subdir union; populates _displayed_items.
+            items = self.collection.select_subdirectories(saved_subdirs)
+            self.view.subdirectory_pane.select(saved_subdirs, quiet=True)
+            self.view.thumbnail_pane.set_search_mode(True)
+            self.view.thumbnail_pane.set_items(items)
+            self._refresh_review_badges_for_displayed()
+        elif len(saved_subdirs) == 1:
+            # Override the load path's default first-subdir selection
+            # with the saved one. Collection + view + thumbnail pane
+            # all need the swap.
+            name = saved_subdirs[0]
+            items = self.collection.select_subdirectory(name)
+            self.view.subdirectory_pane.select([name], quiet=True)
+            self.view.thumbnail_pane.set_search_mode(False)
+            self.view.thumbnail_pane.set_items(items)
+            self._refresh_review_badges_for_displayed()
+        # else: nothing to restore (fresh dataset or no prior state).
+
+        # Restore active thumbnail by matching "subdir/filename" against
+        # currently-displayed items.
+        target_rel = self.settings.last_manual_active_image
+        if not target_rel:
+            return
+        displayed = self.collection.get_displayed_items()
+        for idx, it in enumerate(displayed):
+            rel = f"{it.subdirectory}/{it.image_path.name}"
+            if rel == target_rel:
+                # Programmatically set the thumbnail selection — this
+                # fires on_selection_changed which renders the caption
+                # pane and (importantly) triggers the scroll-to-top.
+                model = self.view.thumbnail_pane.list_view.model()
+                sm = self.view.thumbnail_pane.list_view.selectionModel()
+                qidx = model.index(idx, 0)
+                sm.setCurrentIndex(
+                    qidx, sm.SelectionFlag.ClearAndSelect,
+                )
+                self.view.thumbnail_pane.list_view.scrollTo(qidx)
+                return
+
     def refresh(self):
         """Reload directory while preserving active subdirectory and query."""
         self._pending_restore = (
             self.collection.active_subdirectory,
             self.collection.active_query,
         )
-        self.on_directory_loaded()
+        # Use the user's last default-state choice for any new images
+        # discovered by the refresh — no dialog (the dialog only appears
+        # on explicit Open).
+        self.on_directory_loaded(
+            default_state=self.settings.last_default_new_tag_state,
+        )
 
-    def on_directory_loaded(self):
-        """Called by AppController after a directory is loaded."""
+    def on_directory_loaded(self, *, default_state: str = "manual"):
+        """Called by AppController after a directory is loaded.
+
+        `default_state` (Q7) is forwarded to the reconcile pipeline so
+        new-to-the-DB images get the user-chosen state for their .txt
+        tags. Existing images keep their saved per-tag state.
+        """
         if self.directory.mode == "single":
             items = self.collection.select_single_directory(
                 self.directory.root_directory
             )
             # Single-mode bypasses DirectoryLoadWorker; reconcile on the main
             # thread so image_record rows exist before we wire change handlers.
-            self._reconcile_items_sync(items)
+            self._reconcile_items_sync(items, default_state=default_state)
             self.view.subdirectory_pane.set_subdirectories([])
             self._finish_directory_load(items)
         else:
@@ -421,7 +661,9 @@ class ManualCaptionerController:
             self._load_progress.setMinimumDuration(0)
             self._load_progress.setValue(0)
 
-            self._dir_load_worker = DirectoryLoadWorker(paths)
+            self._dir_load_worker = DirectoryLoadWorker(
+                paths, default_new_image_state=default_state,
+            )
             self._dir_load_worker.progress.connect(
                 lambda cur, total: self._load_progress.setValue(cur)
             )
@@ -472,6 +714,14 @@ class ManualCaptionerController:
         if active_subdir is not None:
             self.view.subdirectory_pane.select([active_subdir], quiet=True)
 
+        # Last: re-apply persisted session state. This overrides the
+        # single-subdir default when the user previously had multi-subdir
+        # selection or was on a different active image. The `_pending_restore`
+        # path (used by `refresh()`) takes precedence — we only restore on
+        # a fresh-open load.
+        if restore is None:
+            self._restore_session_state()
+
     def _finish_directory_load(self, items):
         self.tag_vocab.rebuild(self.collection.get_all_items_flat())
         # Suggestion cache + completer are user_tag-vocab driven; both
@@ -500,39 +750,25 @@ class ManualCaptionerController:
 
     def _wire_db_sync(self, items):
         """Connect `CaptionItem.changed` for every item so edits hit the DB.
-
-        Connections that already exist are skipped (so refresh-and-reload
-        doesn't pile up duplicate handlers on the same item).
-
-        Also restores any persisted unmatched autotags from
-        `image_unmatched_autotag` so they reappear in the UI after a restart.
+        Also sync each item's in-memory buckets from the new image_tag.state
+        column so unmatched + blocked rows survive an app restart.
         """
         if not items:
             return
         session = self._open_db_session()
         try:
-            from src.repositories import image_tag_repo
             for item in items:
-                # Restore unmatched autotags from the DB onto the in-memory
-                # CaptionItem so the tag list re-renders them on first paint.
                 if session is not None and item.record_id is not None:
-                    rows = image_tag_repo.list_unmatched(session, item.record_id)
-                    if rows:
-                        item.set_unmatched_autotags(
-                            [(r.raw_tag, r.confidence) for r in rows]
-                        )
-                        # Indicator restoration happens via the post-load
-                        # _refresh_subdir_highlights call in
-                        # _finish_directory_load; the thumbnail asterisk
-                        # picks up the flag automatically on set_items.
+                    # Phase 5: single source of truth — image_tag.state.
+                    item.sync_from_db(session)
                 if getattr(item, "_db_sync_wired", False):
                     continue
                 item.changed.connect(
-                    # `lambda it=item:` captures `item` at definition time so
-                    # each handler closes over its own row.
                     lambda it=item: self._sync_item_to_db(it)
                 )
                 item._db_sync_wired = True
+            if session is not None:
+                session.commit()
         finally:
             if session is not None:
                 session.close()
@@ -551,9 +787,40 @@ class ManualCaptionerController:
         finally:
             session.close()
 
-    def _reconcile_items_sync(self, items):
+    def _resync_affected_items(
+        self, session, affected_ids: set[int],
+    ) -> None:
+        """Refresh in-memory state + rewrite `.txt` for the items that a
+        bulk DB action just touched.
+
+        The naive loop — walk every loaded item, call sync_from_db, call
+        _serialize_and_save — freezes the UI on large datasets (~9k
+        items × 3 DB queries × file write + cascade).
+
+        This helper iterates ONLY the items the bulk action touched and
+        suppresses the .changed cascade with `blockSignals` so the
+        post-action `.txt` write doesn't trigger a redundant reconcile.
+        """
+        if not affected_ids:
+            return
+        for it in self.collection.get_all_items_flat():
+            if it.record_id is None or it.record_id not in affected_ids:
+                continue
+            it.sync_from_db(session)
+            # Signals blocked so .changed → _sync_item_to_db cascade is
+            # skipped — the DB is already authoritative after the bulk
+            # action's commit.
+            it.blockSignals(True)
+            try:
+                it._serialize_and_save()
+            finally:
+                it.blockSignals(False)
+
+    def _reconcile_items_sync(self, items, *, default_state: str = "manual"):
         """Run the initial reconciliation on the main thread (used by the
-        single-directory load path which doesn't go through DirectoryLoadWorker)."""
+        single-directory load path which doesn't go through
+        DirectoryLoadWorker). `default_state` (Q7) is applied to images
+        whose `image_record` is being created for the first time."""
         if not items:
             return
         session = self._open_db_session()
@@ -561,7 +828,9 @@ class ManualCaptionerController:
             return
         try:
             from src.services import image_sync_service
-            image_sync_service.reconcile_items(session, items)
+            image_sync_service.reconcile_items(
+                session, items, default_new_image_state=default_state,
+            )
             session.commit()
         except Exception:
             session.rollback()
@@ -775,6 +1044,10 @@ class ManualCaptionerController:
                 # rows and unknown-user-tag highlighting always follow the
                 # user as they click around.
                 self._render_active_item()
+            # On every new active-thumbnail change, snap the tag list
+            # back to the top so the user starts at row 0 of the new
+            # image instead of inheriting the previous image's scroll.
+            self.view.caption_pane.scroll_tag_list_to_top()
         else:
             self._primary_index = -1
             self.view.display_image(None)
@@ -786,7 +1059,10 @@ class ManualCaptionerController:
     # Search
     # ------------------------------------------------------------------
 
-    def on_search(self, pattern: str, restrict: bool):
+    def on_search(self, pattern: str, restrict: bool,
+                  search_writeable: bool = True,
+                  search_non_writeable: bool = True,
+                  search_captions: bool = True):
         if not pattern:
             self.on_search_reset()
             return
@@ -812,6 +1088,9 @@ class ManualCaptionerController:
         self._search_worker = SearchWorker(
             self.collection.get_all_items_flat(),
             pattern, restrict, active_sub, sub_items,
+            search_writeable=search_writeable,
+            search_non_writeable=search_non_writeable,
+            search_captions=search_captions,
         )
         self._search_worker.search_complete.connect(self._on_search_finished)
         self._search_worker.start()
@@ -973,52 +1252,845 @@ class ManualCaptionerController:
             )
 
     # ------------------------------------------------------------------
-    # Tag editing
+    # State-aware tag-action dispatcher (spec §7.7 / §5.7 / §5.8)
+    # ------------------------------------------------------------------
+
+    def _is_name_on_whitelist(self, name: str) -> bool:
+        """Lookup installed on the caption pane. Hides Add/Map-to-whitelist
+        items in the right-click menu when the tag is already a whitelist
+        entry (manual stays manual per Q6)."""
+        if not name:
+            return False
+        session = self._open_db_session()
+        if session is None:
+            return False
+        try:
+            from src.repositories import user_tag_repo
+            return user_tag_repo.get_by_name(session, name) is not None
+        finally:
+            session.close()
+
+    def _model_label_for_id(self, model_id):
+        """Lookup installed on the caption pane. Builds whitelist
+        annotation `(<model>)`."""
+        if model_id is None:
+            return None
+        session = self._open_db_session()
+        if session is None:
+            return None
+        try:
+            from src.db.schema import Model
+            from sqlalchemy import select
+            row = session.execute(
+                select(Model).where(Model.id == int(model_id))
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            return row.display_name or row.name
+        finally:
+            session.close()
+
+    def _loaded_image_ids(self) -> list[int]:
+        return [
+            it.record_id for it in self.collection.get_all_items_flat()
+            if it.record_id is not None
+        ]
+
+    def _resolve_state_row(self, item, tag_text: str):
+        """Open a session, read the current state of `tag_text` on `item`,
+        return (session, row) or (None, None) on failure. Caller owns the
+        session and must close it."""
+        if item.record_id is None:
+            return None, None
+        session = self._open_db_session()
+        if session is None:
+            return None, None
+        from src.repositories import image_tag_repo
+        row = image_tag_repo.get_row_by_name(session, item.record_id, tag_text)
+        return session, row
+
+    def on_tag_action(self, tag_text: str, action_id: str):
+        """Single entry point for every per-row state action emitted by
+        the caption pane (spec §7.7). Dispatches to the appropriate
+        tag_state_service method based on (current state, action_id)."""
+        if self._primary_index < 0:
+            return
+        item = self.collection.get_item(self._primary_index)
+        if item is None:
+            return
+        dispatch = {
+            "delete": self._action_delete,
+            "delete_key": self._action_delete_key,
+            "block": self._action_block,
+            "unblock": self._action_unblock,
+            "blacklist": self._action_blacklist,
+            "individually_accept": self._action_individually_accept,
+            "map_to_individually_accept": self._action_map_to_individually_accept,
+            "add_to_whitelist": self._action_add_to_whitelist,
+            "map_to_whitelist": self._action_map_to_whitelist,
+            "delete_from_whitelist": self._action_delete_from_whitelist,
+        }
+        fn = dispatch.get(action_id)
+        if fn is None:
+            return
+        fn(item, tag_text)
+
+    def on_tag_multi_action(self, tags: list, action_id: str):
+        """Multi-row dispatcher. Handles `delete` (right-click bulk delete,
+        confirmation + hard-delete) and `delete_key` (Delete-key fast path,
+        per-state demote without confirmation)."""
+        if self._primary_index < 0:
+            return
+        item = self.collection.get_item(self._primary_index)
+        if item is None or not tags:
+            return
+        if action_id not in ("delete", "delete_key"):
+            return
+        from src.services import tag_state_service
+        from src.repositories import image_tag_repo, image_unmatched_dismissed_repo
+        if action_id == "delete":
+            from PyQt6.QtWidgets import QMessageBox
+            reply = QMessageBox.question(
+                self.view, "Delete tags",
+                f"Delete {len(tags)} tag(s) from this image?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        session = self._open_db_session()
+        if session is None or item.record_id is None:
+            return
+        try:
+            if action_id == "delete":
+                for tag_text in tags:
+                    tag_state_service.delete_tag(
+                        session, item.record_id, tag_text,
+                    )
+            else:
+                for tag_text in tags:
+                    row = image_tag_repo.get_row_by_name(
+                        session, item.record_id, tag_text,
+                    )
+                    if row is None:
+                        continue
+                    if row.state == "whitelist":
+                        tag_state_service.block_per_image(
+                            session, item.record_id, tag_text,
+                        )
+                    elif row.state == "individually_accepted":
+                        tag_state_service.demote_to_unmatched(
+                            session, item.record_id, tag_text,
+                        )
+                    elif row.state == "unmatched":
+                        raw = row.raw_tag or tag_text
+                        tag_state_service.delete_tag(
+                            session, item.record_id, tag_text,
+                        )
+                        image_unmatched_dismissed_repo.add(
+                            session, item.record_id, raw,
+                        )
+                    else:
+                        tag_state_service.delete_tag(
+                            session, item.record_id, tag_text,
+                        )
+            session.commit()
+            item.sync_from_db(session)
+        except Exception:
+            session.rollback()
+        finally:
+            session.close()
+        item._serialize_and_save()
+        self._refresh_indicators_for(item)
+        self._render_active_item()
+
+    # --- Per-action helpers --------------------------------------------------
+
+    def _action_delete(self, item, tag_text: str):
+        """Spec §5.7 †/‡/§ — Delete behavior is state-dependent."""
+        session, row = self._resolve_state_row(item, tag_text)
+        if session is None or row is None:
+            if session is not None:
+                session.close()
+            return
+        state = row.state
+        try:
+            if state == "manual":
+                self._delete_manual(session, item, tag_text)
+            elif state == "whitelist":
+                self._delete_whitelist_with_dialog(session, item, tag_text)
+            elif state == "individually_accepted":
+                self._delete_simple(session, item, tag_text)
+            elif state == "individually_blocked":
+                self._delete_simple(session, item, tag_text)
+            elif state == "unmatched":
+                self._delete_unmatched_with_dismiss(session, item, tag_text, row)
+        finally:
+            session.close()
+        item._serialize_and_save()
+        self._refresh_indicators_for(item)
+        self._render_active_item()
+        self._invalidate_suggestion_cache()
+
+    def _action_delete_key(self, item, tag_text: str):
+        """Delete-key fast path: demote one rank without prompting.
+        manual is hard-deleted; whitelist → individually_blocked and
+        individually_accepted → unmatched on this image only; already-bottom
+        states (individually_blocked, unmatched) hard-delete with the same
+        side effects as `_action_delete`."""
+        from src.services import tag_state_service
+        session, row = self._resolve_state_row(item, tag_text)
+        if session is None or row is None:
+            if session is not None:
+                session.close()
+            return
+        state = row.state
+        try:
+            if state == "manual":
+                self._delete_simple(session, item, tag_text)
+            elif state == "whitelist":
+                tag_state_service.block_per_image(
+                    session, item.record_id, tag_text,
+                )
+                session.commit()
+                item.sync_from_db(session)
+            elif state == "individually_accepted":
+                tag_state_service.demote_to_unmatched(
+                    session, item.record_id, tag_text,
+                )
+                session.commit()
+                item.sync_from_db(session)
+            elif state == "individually_blocked":
+                self._delete_simple(session, item, tag_text)
+            elif state == "unmatched":
+                self._delete_unmatched_with_dismiss(
+                    session, item, tag_text, row,
+                )
+        finally:
+            session.close()
+        item._serialize_and_save()
+        self._refresh_indicators_for(item)
+        self._render_active_item()
+        self._invalidate_suggestion_cache()
+
+    def _delete_simple(self, session, item, tag_text: str):
+        from src.services import tag_state_service
+        tag_state_service.delete_tag(session, item.record_id, tag_text)
+        session.commit()
+        item.sync_from_db(session)
+
+    def _delete_manual(self, session, item, tag_text: str):
+        """§5.7 † — if the name is on the whitelist AND ≥1 loaded image
+        carries a whitelist row for it, prompt the user."""
+        from src.repositories import user_tag_repo, image_tag_repo
+        from src.repositories.image_tag_repo import STATE_WHITELIST
+        ut = user_tag_repo.get_by_name(session, tag_text)
+        affected = 0
+        if ut is not None:
+            ids = self._loaded_image_ids()
+            if ids:
+                rows = image_tag_repo.find_across(
+                    session, ids, tag_text, states=(STATE_WHITELIST,),
+                )
+                affected = len(rows)
+        if affected > 0:
+            from PyQt6.QtWidgets import QMessageBox
+            box = QMessageBox(self.view)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Delete tag")
+            box.setText(
+                f'"{tag_text}" is on the whitelist and would be re-added '
+                "by the next tagger run on this image.\n\nWhat would you "
+                "like to do?"
+            )
+            just_btn = box.addButton(
+                "Just delete", QMessageBox.ButtonRole.AcceptRole,
+            )
+            block_btn = box.addButton(
+                "Delete and individually block",
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is just_btn:
+                self._delete_simple(session, item, tag_text)
+            elif clicked is block_btn:
+                # Delete from manual and insert as individually_blocked
+                # so a future tagger run won't re-add it on this image.
+                from src.services import tag_state_service
+                from src.repositories.image_tag_repo import (
+                    STATE_INDIV_BLOCKED,
+                )
+                tag_state_service.delete_tag(
+                    session, item.record_id, tag_text,
+                )
+                image_tag_repo.set_state(
+                    session, item.record_id, tag_text, STATE_INDIV_BLOCKED,
+                    origin="autotag", raw_tag=tag_text,
+                    user_tag_id=ut.id if ut else None,
+                )
+                session.commit()
+                item.sync_from_db(session)
+            # Cancel → no-op.
+        else:
+            self._delete_simple(session, item, tag_text)
+
+    def _delete_whitelist_with_dialog(self, session, item, tag_text: str):
+        """§5.7 ‡ — three-radio dialog."""
+        from PyQt6.QtWidgets import (
+            QDialog, QDialogButtonBox, QVBoxLayout, QRadioButton, QLabel,
+        )
+        ids = self._loaded_image_ids()
+        # Count affected for the dialog message.
+        from src.repositories import image_tag_repo
+        from src.repositories.image_tag_repo import (
+            STATE_INDIV_ACCEPTED, STATE_INDIV_BLOCKED, STATE_UNMATCHED,
+            STATE_WHITELIST,
+        )
+        wl_rows = image_tag_repo.find_across(
+            session, ids, tag_text, states=(STATE_WHITELIST,),
+        )
+        n_affected = len(wl_rows)
+
+        dlg = QDialog(self.view)
+        dlg.setWindowTitle(f'Delete "{tag_text}"')
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            f'"{tag_text}" is on the whitelist. It currently appears as '
+            f'a whitelist tag on {n_affected} loaded image(s).\n\n'
+            "Choose how to handle the deletion:"
+        ))
+        r1 = QRadioButton("Just this image — individually block")
+        r2 = QRadioButton(
+            "Everywhere — keep current images tagged (demote others to accepted)"
+        )
+        r3 = QRadioButton("Everywhere — hard-delete from all images")
+        r1.setChecked(True)
+        lay.addWidget(r1)
+        lay.addWidget(r2)
+        lay.addWidget(r3)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        from src.services import tag_state_service
+        affected_ids: set[int] = set()
+        if r1.isChecked():
+            tag_state_service.block_per_image(
+                session, item.record_id, tag_text,
+            )
+            affected_ids = {item.record_id}
+        elif r2.isChecked():
+            summary = tag_state_service.delete_whitelist_globally(
+                session, tag_text,
+                loaded_image_ids=ids,
+                sub_mode="demote_others",
+            )
+            affected_ids = {c.image_id for c in summary.changes}
+        else:
+            summary = tag_state_service.delete_whitelist_globally(
+                session, tag_text,
+                loaded_image_ids=ids,
+                sub_mode="hard_delete",
+            )
+            affected_ids = {c.image_id for c in summary.changes}
+        session.commit()
+        self._resync_affected_items(session, affected_ids)
+        self._refresh_completer_from_user_tags()
+
+    def _delete_unmatched_with_dismiss(self, session, item, tag_text: str, row):
+        """§5.7 § — delete + write image_unmatched_dismissed so the next
+        tagger run on this image doesn't re-introduce."""
+        from src.repositories import image_unmatched_dismissed_repo
+        from src.services import tag_state_service
+        raw = row.raw_tag or tag_text
+        tag_state_service.delete_tag(session, item.record_id, tag_text)
+        image_unmatched_dismissed_repo.add(session, item.record_id, raw)
+        session.commit()
+        item.sync_from_db(session)
+
+    def _action_block(self, item, tag_text: str):
+        session = self._open_db_session()
+        if session is None or item.record_id is None:
+            return
+        try:
+            from src.services import tag_state_service
+            tag_state_service.block_per_image(
+                session, item.record_id, tag_text,
+            )
+            session.commit()
+            item.sync_from_db(session)
+        finally:
+            session.close()
+        item._serialize_and_save()
+        self._refresh_indicators_for(item)
+        self._render_active_item()
+
+    def _action_unblock(self, item, tag_text: str):
+        session = self._open_db_session()
+        if session is None or item.record_id is None:
+            return
+        try:
+            from src.services import tag_state_service
+            tag_state_service.unblock_per_image(
+                session, item.record_id, tag_text,
+            )
+            session.commit()
+            item.sync_from_db(session)
+        finally:
+            session.close()
+        item._serialize_and_save()
+        self._refresh_indicators_for(item)
+        self._render_active_item()
+
+    def _action_individually_accept(self, item, tag_text: str):
+        """`a`-key path / right-click "Individually accept". Single image.
+        If an IA mapping exists for the raw, the row lands at IA with
+        the mapped canonical; otherwise it lands at IA with raw as
+        canonical (today's behavior). No cross-image confirm dialog —
+        cross-image promotion is the explicit job of "Map to
+        individually accept…"."""
+        session = self._open_db_session()
+        if session is None or item.record_id is None:
+            return
+        try:
+            from src.services import tag_state_service
+            tag_state_service.accept_unmatched(
+                session, item.record_id, tag_text,
+            )
+            session.commit()
+            item.sync_from_db(session)
+        finally:
+            session.close()
+        item._serialize_and_save()
+        self._refresh_indicators_for(item)
+        self._render_active_item()
+
+    def _action_map_to_individually_accept(self, item, tag_text: str):
+        """Right-click "Map to individually accept…". Opens a dialog
+        autocompleting against existing IA-tier canonical names. On
+        accept, registers the `raw_tag → canonical_name` IA mapping
+        AND promotes only THIS one row to IA (with the chosen canonical
+        as tag_text). Other images' matching unmatched rows are left
+        as-is — the mapping is registered so a subsequent 'a' on those
+        rows will pick up the canonical automatically. Inline-rejects
+        names that already exist at whitelist tier."""
+        from PyQt6.QtWidgets import (
+            QCompleter, QDialog, QDialogButtonBox, QLabel, QLineEdit,
+            QMessageBox, QVBoxLayout,
+        )
+        from PyQt6.QtCore import Qt as _Qt
+
+        session = self._open_db_session()
+        if session is None:
+            return
+        from src.repositories import user_tag_repo
+        ia_names = user_tag_repo.all_names(
+            session, tier="individually_accepted",
+        )
+        session.close()
+
+        dlg = QDialog(self.view)
+        dlg.setWindowTitle("Map to individually accept")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            f'Map "{tag_text}" to which individually-accepted name? '
+            "Existing IA names autocomplete; type a new name to create one."
+        ))
+        edit = QLineEdit(tag_text)
+        comp = QCompleter(ia_names, dlg)
+        comp.setCaseSensitivity(_Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(_Qt.MatchFlag.MatchContains)
+        edit.setCompleter(comp)
+        lay.addWidget(edit)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        edit.selectAll()
+        edit.setFocus()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen = edit.text().strip()
+        if not chosen:
+            return
+
+        session = self._open_db_session()
+        if session is None or item.record_id is None:
+            if session is not None:
+                session.close()
+            return
+        try:
+            from src.repositories import image_tag_repo
+            from src.services import tag_state_service
+            row = image_tag_repo.get_row_by_name(
+                session, item.record_id, tag_text,
+            )
+            raw_tag = (row.raw_tag if row and row.raw_tag else tag_text)
+            try:
+                tag_state_service.create_ia_mapping(
+                    session, raw_tag=raw_tag, canonical_name=chosen,
+                )
+            except tag_state_service.ConflictingTierError as e:
+                QMessageBox.warning(
+                    self.view, "Map to individually accept", str(e),
+                )
+                return
+            # Apply IA to THIS row only. `accept_unmatched` will pick
+            # up the mapping we just created and use the canonical name.
+            tag_state_service.accept_unmatched(
+                session, item.record_id, raw_tag,
+            )
+            session.commit()
+            item.sync_from_db(session)
+        finally:
+            session.close()
+        item._serialize_and_save()
+        self._refresh_indicators_for(item)
+        self._invalidate_suggestion_cache()
+        self._refresh_completer_from_user_tags()
+        self._render_active_item()
+
+    def _other_image_promote_count(
+        self, session, *, match_kind: str, match_value: str,
+        exclude_id: int,
+    ) -> int:
+        """Count rows on loaded images other than `exclude_id` that are in
+        `unmatched` or `individually_accepted` and match either `tag_text`
+        (match_kind='name') or `raw_tag` (match_kind='raw'). Used to
+        decide whether to prompt before a cross-image whitelist promotion;
+        individually_blocked rows are intentionally excluded because the
+        service layer leaves them alone (the user already rejected them
+        per image)."""
+        from sqlalchemy import select, func
+        from src.db.schema import ImageTag
+        from src.repositories.image_tag_repo import (
+            STATE_INDIV_ACCEPTED, STATE_UNMATCHED,
+        )
+        ids = [i for i in self._loaded_image_ids() if i != exclude_id]
+        if not ids or not match_value:
+            return 0
+        col = ImageTag.tag_text if match_kind == "name" else ImageTag.raw_tag
+        return int(session.execute(
+            select(func.count()).select_from(ImageTag).where(
+                ImageTag.image_id.in_(ids),
+                func.lower(col) == match_value.lower(),
+                ImageTag.state.in_((STATE_UNMATCHED, STATE_INDIV_ACCEPTED)),
+            )
+        ).scalar() or 0)
+
+    def _action_add_to_whitelist(self, item, tag_text: str):
+        """Promote across the loaded dataset. Confirm with the user only
+        when the promotion will affect rows on other images; the count is
+        of `unmatched` + `individually_accepted` rows (matching `tag_text`)
+        on those other images. individually_blocked rows are left alone."""
+        session = self._open_db_session()
+        if session is None:
+            return
+        try:
+            n_other = self._other_image_promote_count(
+                session, match_kind="name", match_value=tag_text,
+                exclude_id=item.record_id,
+            )
+            if n_other > 0:
+                from PyQt6.QtWidgets import QMessageBox
+                reply = QMessageBox.question(
+                    self.view, "Add to whitelist",
+                    f"{n_other} matching autotag(s) on other loaded "
+                    "images will be promoted to the whitelist. Continue?",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+            from src.services import tag_state_service
+            summary = tag_state_service.promote_to_whitelist(
+                session, tag_text,
+                loaded_image_ids=self._loaded_image_ids(),
+            )
+            session.commit()
+            self._resync_affected_items(
+                session, {c.image_id for c in summary.changes},
+            )
+        finally:
+            session.close()
+        self._refresh_completer_from_user_tags()
+        self._invalidate_suggestion_cache()
+        self._render_active_item()
+
+    def _action_map_to_whitelist(self, item, tag_text: str):
+        """Open the Map-to-whitelist dialog with `tag_text` pre-filled
+        and selected (per §5.8 `a` rule on individually_accepted rows).
+        The line edit autocompletes against existing whitelist names; the
+        user can accept the current name (which adds it to the whitelist
+        as a new entry) or type a different existing name."""
+        from PyQt6.QtWidgets import (
+            QCompleter, QDialog, QDialogButtonBox, QLabel, QLineEdit,
+            QVBoxLayout,
+        )
+        from PyQt6.QtCore import Qt as _Qt
+
+        session = self._open_db_session()
+        if session is None:
+            return
+        from src.repositories import user_tag_repo
+        names = user_tag_repo.all_names(session)
+        session.close()
+
+        dlg = QDialog(self.view)
+        dlg.setWindowTitle("Map to whitelist")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            f'Map "{tag_text}" to which whitelist tag? '
+            "Existing names autocomplete; type a new name to create one."
+        ))
+        edit = QLineEdit(tag_text)
+        comp = QCompleter(names, dlg)
+        comp.setCaseSensitivity(_Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(_Qt.MatchFlag.MatchContains)
+        edit.setCompleter(comp)
+        lay.addWidget(edit)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        edit.selectAll()
+        edit.setFocus()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen = edit.text().strip()
+        if not chosen:
+            return
+
+        ids = self._loaded_image_ids()
+        # Resolve the raw_tag: for unmatched / individually_accepted rows
+        # the raw is in image_tag.raw_tag. Look it up.
+        session = self._open_db_session()
+        if session is None:
+            return
+        try:
+            from src.repositories import image_tag_repo
+            from src.services import tag_state_service
+            row = image_tag_repo.get_row_by_name(
+                session, item.record_id, tag_text,
+            )
+            raw_tag = (row.raw_tag if row and row.raw_tag else tag_text)
+            n_other = self._other_image_promote_count(
+                session, match_kind="raw", match_value=raw_tag,
+                exclude_id=item.record_id,
+            )
+            if n_other > 0:
+                from PyQt6.QtWidgets import QMessageBox
+                reply = QMessageBox.question(
+                    self.view, "Map to whitelist",
+                    f'{n_other} matching autotag(s) on other loaded '
+                    f'images will be mapped from "{raw_tag}" → '
+                    f'"{chosen}" and promoted to the whitelist. Continue?',
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+            summary = tag_state_service.map_to_whitelist(
+                session, raw_tag, chosen,
+                model_id=self._tagger_model_id,
+                loaded_image_ids=ids,
+            )
+            session.commit()
+            self._resync_affected_items(
+                session, {c.image_id for c in summary.changes},
+            )
+        finally:
+            session.close()
+        self._refresh_completer_from_user_tags()
+        self._invalidate_suggestion_cache()
+        self._render_active_item()
+
+    def _action_delete_from_whitelist(self, item, tag_text: str):
+        """§5.7 — Delete from whitelist. Three sub-modes:
+        demote_others (whitelist rows → individually_accepted),
+        demote_to_unmatched (all autotag-origin rows → unmatched, manual
+        rows untouched), and hard_delete (drop every row)."""
+        from PyQt6.QtWidgets import (
+            QDialog, QDialogButtonBox, QVBoxLayout, QRadioButton, QLabel,
+        )
+        ids = self._loaded_image_ids()
+        session = self._open_db_session()
+        if session is None:
+            return
+        from src.repositories import image_tag_repo
+        from src.repositories.image_tag_repo import STATE_WHITELIST
+        wl_rows = image_tag_repo.find_across(
+            session, ids, tag_text, states=(STATE_WHITELIST,),
+        )
+        n_affected = len(wl_rows)
+        session.close()
+
+        dlg = QDialog(self.view)
+        dlg.setWindowTitle(f'Delete "{tag_text}" from whitelist')
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            f'"{tag_text}" currently appears on {n_affected} loaded image(s) '
+            "as a whitelist tag. Choose how to deal with the existing rows:"
+        ))
+        r1 = QRadioButton(
+            "Keep current images tagged (demote others to individually accepted)"
+        )
+        r2 = QRadioButton(
+            "Demote all autotagged instances to unmatched "
+            "(keep manually-tagged instances intact)"
+        )
+        r3 = QRadioButton("Hard-delete from all images")
+        r1.setChecked(True)
+        lay.addWidget(r1)
+        lay.addWidget(r2)
+        lay.addWidget(r3)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        if r1.isChecked():
+            sub_mode = "demote_others"
+        elif r2.isChecked():
+            sub_mode = "demote_to_unmatched"
+        else:
+            sub_mode = "hard_delete"
+        session = self._open_db_session()
+        if session is None:
+            return
+        try:
+            from src.services import tag_state_service
+            summary = tag_state_service.delete_whitelist_globally(
+                session, tag_text,
+                loaded_image_ids=ids,
+                sub_mode=sub_mode,
+            )
+            session.commit()
+            self._resync_affected_items(
+                session, {c.image_id for c in summary.changes},
+            )
+        finally:
+            session.close()
+        self._refresh_completer_from_user_tags()
+        self._invalidate_suggestion_cache()
+        self._render_active_item()
+
+    def _action_blacklist(self, item, tag_text: str):
+        from PyQt6.QtWidgets import QMessageBox
+        ids = self._loaded_image_ids()
+        reply = QMessageBox.question(
+            self.view, "Blacklist tag",
+            f'Blacklist "{tag_text}"?\n\n'
+            f"Future tagger runs across the dataset will ignore it, "
+            f"and every matching row across the {len(ids)} loaded "
+            f"image(s) will be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        session = self._open_db_session()
+        if session is None:
+            return
+        try:
+            from src.services import tag_state_service
+            # Resolve raw_tag: for autotag-origin rows the raw might
+            # differ from tag_text.
+            from src.repositories import image_tag_repo
+            row = image_tag_repo.get_row_by_name(
+                session, item.record_id, tag_text,
+            )
+            raw_tag = row.raw_tag if (row and row.raw_tag) else tag_text
+            summary = tag_state_service.blacklist_raw(
+                session, raw_tag, loaded_image_ids=ids,
+            )
+            session.commit()
+            self._resync_affected_items(
+                session, {c.image_id for c in summary.changes},
+            )
+        finally:
+            session.close()
+        self._render_active_item()
+
+    # ------------------------------------------------------------------
+    # Tag editing (legacy entry points kept for tag entry box + reorder
+    # + rename signals — these stay synchronous and small)
     # ------------------------------------------------------------------
 
     def on_tag_added(self, tag: str):
+        """Tag-entry-box / completer → add `tag` as manual on the active
+        image(s). Per Q7 (whitelist-purity invariant) this does NOT add
+        to the whitelist — manual is rank 1 and stands alone."""
         if self._primary_index < 0:
             return
-        # The "as-you-tag" path also accumulates the tag into the user_tag
-        # repository (request line 44 — "new tags automatically added to
-        # the existing pool of tags").
-        self._upsert_user_tag(tag)
         if self._is_multi_select():
             added_any = False
-            displayed = self.collection.get_displayed_items()
             for idx in self._selected_indices:
                 item = self.collection.get_item(idx)
                 if item and item.add_tag(tag):
                     added_any = True
                     self.view.thumbnail_pane.update_preview(idx, item.thumbnail_preview)
+                    self._refresh_indicators_for(item)
             if added_any:
                 self.tag_vocab.add_tag(tag)
+                self._invalidate_suggestion_cache()
+                self._refresh_completer_from_user_tags()
             self._refresh_common_tags()
         else:
             item = self.collection.get_item(self._primary_index)
             if item is None:
                 return
-            if not item.add_tag(tag):
-                # `add_tag` returns False if the tag is already on the item.
-                # Still need the cross-dataset promote step below — another
-                # loaded image might have the unmatched row.
-                pass
-            else:
+            if item.add_tag(tag):
                 self.tag_vocab.add_tag(tag)
+                self._invalidate_suggestion_cache()
+                self._refresh_completer_from_user_tags()
                 self._render_active_item()
                 self.view.thumbnail_pane.update_preview(
                     self._primary_index, item.thumbnail_preview
                 )
+                self._refresh_indicators_for(item)
 
-        # Exact-name auto-match: any loaded image carrying `tag` as an
-        # unmatched autotag is promoted to a user tag with this name.
-        # Mirrors the harmonization-service fallback (so the user doesn't
-        # need to create an explicit autotag_mapping just because they
-        # already have that user tag).
-        self.promote_raw_across_dataset(tag, tag)
-        # New user_tag → invalidate fuzzy cache and refresh completer.
-        self._invalidate_suggestion_cache()
-        self._refresh_completer_from_user_tags()
+        # Per-image dedup: typing a tag whose name is currently in this
+        # image's `individually_blocked` bucket should override the block
+        # (rank 1 manual > rank 4 blocked). Drop the blocked entry from
+        # memory; the next reconcile mirrors the new state.
+        self._override_blocked_passthrough_for_typed_tag(tag)
+
+    def _override_blocked_passthrough_for_typed_tag(self, tag: str) -> None:
+        """When the user types `tag`, any image whose state for `tag` is
+        currently `individually_blocked` is upgraded to `manual` per the
+        rank rule (rank 1 wins over rank 4). The dedup pass in
+        `image_sync_service._reconcile_tags` handles the actual
+        transition automatically when add_tag → _serialize_and_save runs."""
+        if not tag:
+            return
+        # No explicit action needed — the rank rule via dedup handles it.
+        # Refresh indicators so the amber-row count stops being shown.
+        for it in self._get_selected_items():
+            if it.has_blocked_passthrough(tag):
+                it.remove_blocked_passthrough(tag)
+                self._refresh_indicators_for(it)
 
     def _upsert_user_tag(self, tag: str):
         """Idempotent: drop into user_tag (case-insensitive). Tolerates the
@@ -1113,30 +2185,39 @@ class ManualCaptionerController:
         5. Auto-promote any pre-existing `image_unmatched_autotag` rows
            whose raw_tag matches `old_name` onto the new name across all
            loaded items (no need to re-run the tagger).
+
+        Performance: each in-memory `rename_tag_by_name` emits `.changed`,
+        which would normally fire `_sync_item_to_db` and open a fresh DB
+        session per item. On a 9k-item dataset that's 9k session opens +
+        27k reconcile queries on the UI thread — looks like a hang and
+        the user has to force-kill. We block signals during the rename
+        loop, batch the reconciles into a single session afterward, and
+        let `promote_raw_across_dataset` (which has the same flaw) take
+        the same blocked path via the affected-ids fast lane.
         """
         old_name = (old_name or "").strip()
         new_name = (new_name or "").strip()
         if not old_name or not new_name:
             return
-        old_lower = old_name.lower()
 
-        # 1. Rewrite .txt content (and emits .changed → DB image_tag rows
-        # get updated via reconcile, with origin/confidence preserved).
+        # 1. Rewrite .txt content. Signals blocked → no per-item
+        # .changed → _sync_item_to_db cascade. We'll batch-sync below.
+        changed_items = []
         for item in self.collection.get_all_items_flat():
-            tags = item.tags
-            changed = False
-            for i, tag in enumerate(tags):
-                if tag.strip().lower() == old_lower:
-                    tags[i] = new_name
-                    changed = True
-            if changed:
-                item.tags = tags
+            item.blockSignals(True)
+            try:
+                if item.rename_tag_by_name(old_name, new_name):
+                    changed_items.append(item)
+            finally:
+                item.blockSignals(False)
 
-        # 2-4. user_tag rename/merge + explicit raw-tag mapping.
+        # 2-4. user_tag rename/merge + autotag_mapping + batch-reconcile
+        # every changed item in a single session.
         session = self._open_db_session()
         if session is not None:
             try:
                 from src.repositories import user_tag_repo, autotag_mapping_repo
+                from src.services import image_sync_service
                 if user_tag_repo.get_by_name(session, old_name) is not None:
                     # Renames in place when target doesn't exist, merges
                     # otherwise. Either way, autotag_mapping rows that were
@@ -1153,6 +2234,27 @@ class ManualCaptionerController:
                     session, raw_tag=old_name, user_tag=new_ut,
                     source_model_id=None,
                 )
+                # Bulk-rename every image_tag row's tag_text BEFORE the
+                # per-item reconcile runs. Without this the reconcile
+                # sees disk text "new_name" but DB rows at "old_name",
+                # creates fresh state='manual' rows at "new_name", and
+                # silently demotes the row's state (a real footgun for
+                # whitelist + IA rows alike, but invisible until you
+                # navigate away and back). Updating in bulk first means
+                # the reconcile's quick-path (same names + positions)
+                # fires and preserves state in place.
+                from sqlalchemy import func, update as sql_update
+                from src.db.schema import ImageTag
+                session.execute(
+                    sql_update(ImageTag)
+                    .where(func.lower(ImageTag.tag_text) == old_name.lower())
+                    .values(tag_text=new_name)
+                )
+                # Batch reconcile — one session for all changed items
+                # instead of N session opens via the .changed cascade.
+                for item in changed_items:
+                    if item.record_id is not None:
+                        image_sync_service.on_item_changed(session, item)
                 session.commit()
             finally:
                 session.close()
@@ -1163,8 +2265,28 @@ class ManualCaptionerController:
         self.tag_vocab.rename_tag(old_name, new_name)
         self._invalidate_suggestion_cache()
         self._refresh_completer_from_user_tags()
+        # Refresh thumbnail preview text under EVERY displayed thumbnail
+        # row that was changed by the rename. Without this, only the
+        # active item's caption pane shows the new name — other
+        # thumbnails keep their stale preview from set_items.
+        self._refresh_previews_for(changed_items)
         if self._primary_index >= 0:
             self._render_active_item()
+
+    def _refresh_previews_for(self, changed_items) -> None:
+        """Push fresh preview text into the thumbnail model for each
+        currently-displayed item that's in `changed_items`. Items not in
+        the displayed list are picked up the next time their subdir is
+        selected (set_items re-reads ci.thumbnail_preview)."""
+        if not changed_items:
+            return
+        changed_ids = {id(it) for it in changed_items}
+        displayed = self.collection.get_displayed_items()
+        for idx, it in enumerate(displayed):
+            if id(it) in changed_ids:
+                self.view.thumbnail_pane.update_preview(
+                    idx, it.thumbnail_preview,
+                )
 
     def on_delete_user_tag_from_repo(self, tag_name: str):
         """Globally delete a user tag: remove from the user_tag repository
@@ -1248,18 +2370,22 @@ class ManualCaptionerController:
             new_common.insert(to_idx, tag)
             new_common_lower = [t.lower() for t in new_common]
 
+            common_set = {t.lower() for t in old_common}
             for idx in self._selected_indices:
                 item = self.collection.get_item(idx)
                 if item is None:
                     continue
-                tags = item.tags
-                # Find slots that hold common tags
-                common_set = {t.lower() for t in old_common}
+                tags = list(item.tags)
+                # Find slots that hold common tags and rewrite them in the
+                # new common-order. Non-common tags keep their positions.
                 common_slots = [i for i, t in enumerate(tags) if t.lower() in common_set]
-                # Place new common order into those slots
                 for slot, new_tag in zip(common_slots, new_common):
                     tags[slot] = new_tag
-                item.tags = tags
+                # set_writeable_order rearranges _tags by name while
+                # preserving each TagInstance's state/confidence/raw —
+                # the previous `item.tags = tags` setter would have
+                # flattened every row in every selected image to manual.
+                item.set_writeable_order(tags)
                 self.view.thumbnail_pane.update_preview(idx, item.thumbnail_preview)
             self._refresh_common_tags()
         else:
@@ -1281,11 +2407,16 @@ class ManualCaptionerController:
         item = self.collection.get_item(self._primary_index)
         if item is None:
             return
+        was_captioned = item.is_captioned
         item.caption = text
         self.view.thumbnail_pane.update_preview(
             self._primary_index, item.thumbnail_preview
         )
         self._update_stats()
+        # Only refresh indicators when the chip's C slot actually flipped
+        # — keystroke-by-keystroke chip churn is wasteful.
+        if was_captioned != item.is_captioned:
+            self._refresh_indicators_for(item)
 
     # ------------------------------------------------------------------
     # Gemini captioning
@@ -1308,14 +2439,21 @@ class ManualCaptionerController:
         self._active_worker = GeminiCaptionWorker(
             service, items, model_name, prompt_text, parent=self.view
         )
-        self._active_worker.image_completed.connect(self._on_caption_result)
+        # Snapshot `items` into the slot so a mid-flight selection
+        # change can't reroute the result to a different image.
+        job_items = list(items)
+        self._active_worker.image_completed.connect(
+            lambda idx, cap, _items=job_items:
+                self._on_caption_result(_items, idx, cap)
+        )
         self._active_worker.progress.connect(
             lambda current, total: self.view.model_pane.set_loading(
                 "gemini", True, current, total
             )
         )
         self._active_worker.error.connect(
-            lambda idx, msg: self._on_caption_error("gemini", idx, msg)
+            lambda idx, msg, _items=job_items:
+                self._on_caption_error("gemini", _items, idx, msg)
         )
         self._active_worker.finished.connect(
             lambda: self._on_captioning_done("gemini")
@@ -1354,14 +2492,20 @@ class ManualCaptionerController:
             model_name=model_name if needs_load else None,
             parent=self.view,
         )
-        self._active_worker.image_completed.connect(self._on_caption_result)
+        # See on_gemini_run — same selection-changes-mid-flight bug.
+        job_items = list(items)
+        self._active_worker.image_completed.connect(
+            lambda idx, cap, _items=job_items:
+                self._on_caption_result(_items, idx, cap)
+        )
         self._active_worker.progress.connect(
             lambda current, total: self.view.model_pane.set_loading(
                 "hf", True, current, total
             )
         )
         self._active_worker.error.connect(
-            lambda idx, msg: self._on_caption_error("hf", idx, msg)
+            lambda idx, msg, _items=job_items:
+                self._on_caption_error("hf", _items, idx, msg)
         )
         self._active_worker.model_load_failed.connect(self._on_hf_load_failed)
         self._active_worker.finished.connect(
@@ -1372,10 +2516,14 @@ class ManualCaptionerController:
     def _on_hf_load_failed(self, error_msg: str):
         self.view.model_pane.set_hf_model_status(f"Error: {error_msg}", False)
 
-    def _on_caption_error(self, provider: str, index_in_selection: int, error_msg: str):
-        items = self._get_selected_items()
-        if 0 <= index_in_selection < len(items):
-            name = items[index_in_selection].image_path.name
+    def _on_caption_error(self, provider: str, job_items: list,
+                          index_in_selection: int, error_msg: str):
+        """`job_items` is the snapshot bound to the worker at start time.
+        Don't re-derive from `_get_selected_items()` — the user may have
+        clicked away while the job was in flight, and the index would
+        then point at the wrong image."""
+        if 0 <= index_in_selection < len(job_items):
+            name = job_items[index_in_selection].image_path.name
         else:
             name = f"image {index_in_selection}"
         self.view.model_pane.set_caption_error(provider, f"Error on {name}: {error_msg}")
@@ -1406,12 +2554,14 @@ class ManualCaptionerController:
                 items.append(displayed[idx])
         return items
 
-    def _on_caption_result(self, index_in_selection: int, caption: str):
-        """Handle a single completed caption from a worker."""
-        items = self._get_selected_items()
-        if not (0 <= index_in_selection < len(items)):
+    def _on_caption_result(self, job_items: list, index_in_selection: int,
+                           caption: str):
+        """Handle a single completed caption from a worker. `job_items`
+        is the snapshot bound at job start so a mid-flight selection
+        change can't reroute the result to a different image."""
+        if not (0 <= index_in_selection < len(job_items)):
             return
-        item = items[index_in_selection]
+        item = job_items[index_in_selection]
         item.replace_caption(caption)
 
         # Update the thumbnail preview for this item in the displayed list.
@@ -1420,6 +2570,10 @@ class ManualCaptionerController:
             disp_idx = displayed.index(item)
             self.view.thumbnail_pane.update_preview(disp_idx, item.thumbnail_preview)
         except ValueError:
+            # The user may have selected a different subdir; the item
+            # is no longer in the displayed list. The .txt + DB write
+            # already landed via replace_caption — when the user
+            # navigates back, the caption pane reads from disk/DB.
             pass
 
         # If this is the currently-viewed primary item, refresh the caption pane.
@@ -1427,6 +2581,9 @@ class ManualCaptionerController:
             primary_item = self.collection.get_item(self._primary_index)
             if primary_item is item:
                 self._render_active_item()
+
+        # Update the thumbnail [MAC] chip's C slot + the subdir aggregate.
+        self._refresh_indicators_for(item)
 
     def _on_captioning_done(self, provider: str):
         self.view.model_pane.set_loading(provider, False)
@@ -1584,70 +2741,44 @@ class ManualCaptionerController:
         self._tagger_pending_model_name = None
 
     def _on_tag_result(self, index_in_selection: int, raw_tags: list):
-        # Use the snapshot captured at run start so user-driven selection
-        # changes mid-run don't redirect results to the wrong CaptionItems.
+        """Per-image tagger result handler. Phase 5 — uses
+        tag_state_service.apply_autotag_run end-to-end (writes the new
+        state column for matched + unmatched, preserves blocked /
+        accepted rows across runs). No more legacy table writes."""
         items = getattr(self, "_tagger_pending_items", None) or self._get_selected_items()
         if not (0 <= index_in_selection < len(items)):
             return
         item = items[index_in_selection]
         session = self._open_db_session()
-        try:
-            if session is not None:
-                result = tag_harmonization_service.apply(
-                    session,
-                    list(raw_tags),
+        if session is None or item.record_id is None:
+            # No DB → cosmetic in-memory fallback so a tagger run on a
+            # not-yet-reconciled item still shows results in the UI.
+            fallback = sorted(
+                [(r, float(c or 0.0)) for r, c in raw_tags],
+                key=lambda x: -x[1],
+            )
+            item.replace_autotag_section(fallback, [])
+        else:
+            try:
+                from src.repositories import image_state_repo
+                from src.services import tag_state_service
+                tag_state_service.apply_autotag_run(
+                    session, item.record_id,
                     model_id=self._tagger_model_id,
-                    harmonize=bool(self.settings.harmonize_autotags),
+                    raw_tags=list(raw_tags),
                     confidence_threshold=self._effective_threshold(),
-                    image_id=item.record_id,
                 )
-            else:
-                # No DB → degenerate to "no harmonization".
-                from src.services.tag_harmonization_service import HarmonizationResult
-                # Preserve confidences; sort DESC so even the no-DB fallback
-                # respects probability ordering.
-                fallback = sorted(
-                    [(r, float(c or 0.0)) for r, c in raw_tags],
-                    key=lambda x: -x[1],
-                )
-                result = HarmonizationResult(
-                    matched=fallback, unmatched=[],
-                )
-
-            # Replace the matched + unmatched sections on the item. This
-            # writes the .txt with [user tags, matched (DESC), caption] and
-            # updates the in-memory unmatched list. The .changed signal
-            # fires once and the DB-sync hook mirrors origin + confidence
-            # into image_tag rows.
-            item.replace_autotag_section(result.matched, result.unmatched)
-
-            # Persist unmatched autotags into `image_unmatched_autotag` so
-            # they survive an app restart (§4.3). Clear previous unmatched
-            # rows for this image first so a re-run doesn't accumulate stale
-            # entries from a prior tagger model.
-            if session is not None and item.record_id is not None:
-                from src.repositories import image_tag_repo, image_state_repo
-                image_tag_repo.clear_unmatched_for_image(session, item.record_id)
-                for raw, conf in result.unmatched:
-                    image_tag_repo.add_unmatched(
-                        session, item.record_id, raw,
-                        source_model_id=self._tagger_model_id,
-                        confidence=conf,
-                    )
-                # Bump autotagged_at so review eligibility + invalidation
-                # work. This fires regardless of whether anything matched —
-                # an autotag run that produces only unmatched is still an
-                # "auto event" the user may want to look at.
                 image_state_repo.mark_tagged(
                     session, item.record_id,
                     origin="autotag",
                     model_id=self._tagger_model_id,
                 )
-
-            if session is not None:
                 session.commit()
-        finally:
-            if session is not None:
+                item.sync_from_db(session)
+                item._serialize_and_save()
+            except Exception:
+                session.rollback()
+            finally:
                 session.close()
 
         # Refresh the thumbnail-pane preview line so the tag list reflects
@@ -1768,6 +2899,12 @@ class ManualCaptionerController:
         unmatched = None
         if not self.settings.hide_unmatched_autotags:
             unmatched = item.unmatched_autotags
+        # Blocked-passthrough rows follow the same hide toggle (when the
+        # user opts to hide unmatched, they're hiding "noisy" autotag
+        # candidates in general).
+        blocked = None
+        if not self.settings.hide_unmatched_autotags:
+            blocked = item.blocked_passthrough_autotags
         unknown = None
         if self.settings.highlight_unknown_user_tags:
             unknown = self._unknown_user_tags(item.tags)
@@ -1779,9 +2916,17 @@ class ManualCaptionerController:
         # have conf=None and get no tooltip.
         tag_meta = item.tag_metadata()
         tag_confs = {k: v[1] for k, v in tag_meta.items()}
+        tag_states = item.tag_states()
+        tag_raws = item.tag_raws()
+        previously_ia_raws = self._get_previously_ia_raws()
         self.view.caption_pane.set_tags(
-            item.tags, unmatched=unmatched, unknown_user_tags=unknown,
+            item.tags, unmatched=unmatched,
+            blocked_passthrough=blocked,
+            unknown_user_tags=unknown,
             tag_confidences=tag_confs,
+            tag_states=tag_states,
+            tag_raws=tag_raws,
+            previously_ia_raws=previously_ia_raws,
         )
         self.view.caption_pane.set_caption(item.caption)
         self.view.caption_pane.set_caption_enabled(True)
@@ -1867,6 +3012,49 @@ class ManualCaptionerController:
                 by_index[idx] = bool(by_id.get(it.record_id, False))
         self.view.thumbnail_pane.set_all_reviewed(by_index)
 
+    def reload_captions_from_disk(self) -> None:
+        """Walk every loaded CaptionItem and re-read its caption from
+        the .txt file. Used after the bulk captioner finishes — the
+        bulk side wrote new captions to disk but each CaptionItem's
+        in-memory `_caption` is the stale value cached at construction.
+        Without this refresh the user has to restart the app to see
+        them. Refreshes only what actually changed, so a dataset of
+        already-current items is essentially free."""
+        changed_items = []
+        changed_subdirs: set[str] = set()
+        for item in self.collection.get_all_items_flat():
+            if item.reload_caption_from_disk():
+                changed_items.append(item)
+                changed_subdirs.add(item.subdirectory)
+        if not changed_items:
+            return
+        # Refresh thumbnail preview (caption is part of preview text) +
+        # state chip (the C slot just flipped for many of these).
+        displayed = self.collection.get_displayed_items()
+        changed_set = {id(it) for it in changed_items}
+        for idx, it in enumerate(displayed):
+            if id(it) in changed_set:
+                try:
+                    self.view.thumbnail_pane.update_preview(
+                        idx, it.thumbnail_preview,
+                    )
+                except AttributeError:
+                    pass
+                try:
+                    self.view.thumbnail_pane.refresh_state_chip(idx)
+                except AttributeError:
+                    pass
+        # One subdir-chip update per affected subdir (cheap; in-memory).
+        for sub in changed_subdirs:
+            self._refresh_subdir_chip_for_subdir(sub)
+        # If the user is currently viewing one of the freshly-captioned
+        # items, refresh the caption pane so the new text shows up
+        # without them having to navigate away and back.
+        if self._primary_index >= 0:
+            primary = self.collection.get_item(self._primary_index)
+            if any(it is primary for it in changed_items):
+                self._render_active_item()
+
     def _refresh_review_badge_for_item(self, item) -> None:
         """Recompute a single item's badge (used after an autotag run on
         that item: the autotagged_at bump may make the badge stale)."""
@@ -1933,6 +3121,9 @@ class ManualCaptionerController:
         ]
         if not targets:
             return
+        # Invalidate any in-flight dwell timer — its fire would otherwise
+        # race with this clear and re-mark the image reviewed.
+        self._review_epoch += 1
         session = self._open_db_session()
         if session is None:
             return
@@ -1954,6 +3145,10 @@ class ManualCaptionerController:
         ]
         if not ids:
             return
+        # Same anti-race as on_mark_unreviewed_for_images: bump the epoch
+        # so a pending dwell timer can't re-mark anything reviewed after
+        # the clear lands.
+        self._review_epoch += 1
         session = self._open_db_session()
         if session is None:
             return
@@ -1976,287 +3171,48 @@ class ManualCaptionerController:
         finally:
             session.close()
 
-    # ------------------------------------------------------------------
-    # Unmatched-tag context-menu handlers (Flow A/B/C)
-    # ------------------------------------------------------------------
-
-    def on_unmatched_add_as_is(self, raw: str):
-        """Flow A: insert raw as user_tag, create self-mapping, promote."""
-        if self._primary_index < 0:
-            return
-        item = self.collection.get_item(self._primary_index)
-        if item is None:
-            return
-        session = self._open_db_session()
-        if session is None:
-            return
-        try:
-            from src.repositories import user_tag_repo, autotag_mapping_repo
-            user_tag_repo.upsert(session, raw)
-            ut = user_tag_repo.get_by_name(session, raw)
-            autotag_mapping_repo.upsert(
-                session, raw_tag=raw, user_tag=ut, source_model_id=None
-            )
-            session.commit()
-        finally:
-            session.close()
-        # Promote across every loaded image that carries this raw as an
-        # unmatched tag — not just the current one. Matches the design plan's
-        # intent: "other images with the same raw tag will see it
-        # auto-matched on their next render pass."
-        self.promote_raw_across_dataset(raw, raw)
-        self._invalidate_suggestion_cache()
-        self._refresh_completer_from_user_tags()
-
     def promote_raw_across_dataset(self, raw_tag: str, user_tag_name: str) -> int:
-        """Walk every loaded CaptionItem and promote any item that has
-        `raw_tag` as an unmatched autotag onto its user-tag list as
-        `user_tag_name`. Clears the in-memory + image_unmatched_autotag rows
-        for each, refreshes indicators, and re-renders the active item.
+        """Walk every loaded item and promote any image_tag row with this
+        raw to whitelist via tag_state_service. Used by app_controller's
+        mapping_added bridge so a new mapping added in the settings tab
+        retroactively promotes already-loaded unmatched rows.
 
-        Returns the number of items promoted. Safe to call when there's no
-        active item; the in-memory unmatched set still gets cleared.
-        """
-        targets = [
-            item for item in self.collection.get_all_items_flat()
-            if item.has_unmatched_autotag(raw_tag)
-        ]
-        if not targets:
+        Refreshes only the items the service actually touched. The
+        previous all-items loop did `sync_from_db + _serialize_and_save`
+        on every loaded image, and each `_serialize_and_save` emitted
+        `.changed` → opened a fresh session → ran a full reconcile per
+        item; on a 9k-item dataset this looked like a hang."""
+        if not raw_tag or not user_tag_name:
             return 0
-
-        session = self._open_db_session()
-        try:
-            if session is not None:
-                from src.repositories import image_tag_repo
-                for item in targets:
-                    if item.record_id is not None:
-                        image_tag_repo.remove_unmatched(
-                            session, item.record_id, raw_tag,
-                        )
-                session.commit()
-        finally:
-            if session is not None:
-                session.close()
-
-        for item in targets:
-            item.promote_unmatched_to_user_tag(raw_tag, user_tag_name)
-            self._refresh_indicators_for(item)
-        self.tag_vocab.add_tag(user_tag_name)
-        self._render_active_item()
-        return len(targets)
-
-    def on_unmatched_match_requested(self, raw: str):
-        """Flow B: prompt user for an existing user_tag; if found, persist
-        mapping and prompt 'apply to N others'."""
-        if self._primary_index < 0:
-            return
-        item = self.collection.get_item(self._primary_index)
-        if item is None:
-            return
-
-        # Build the list of available user tags for an autocomplete dialog.
+        ids = [
+            it.record_id for it in self.collection.get_all_items_flat()
+            if it.record_id is not None
+        ]
+        if not ids:
+            return 0
         session = self._open_db_session()
         if session is None:
-            return
+            return 0
         try:
-            from src.repositories import user_tag_repo, autotag_mapping_repo, image_tag_repo
-            user_names = user_tag_repo.all_names(session)
-        finally:
-            session.close()
-
-        from PyQt6.QtWidgets import QInputDialog, QMessageBox
-        chosen, ok = QInputDialog.getItem(
-            self.view, "Match autotag",
-            f'Match raw tag "{raw}" to which user tag?',
-            user_names, 0, True,
-        )
-        if not ok or not chosen.strip():
-            return
-        chosen = chosen.strip()
-
-        session = self._open_db_session()
-        if session is None:
-            return
-        try:
-            ut = user_tag_repo.upsert(session, chosen)
-            autotag_mapping_repo.upsert(
-                session, raw_tag=raw, user_tag=ut, source_model_id=None,
+            from src.services import tag_state_service
+            summary = tag_state_service.map_to_whitelist(
+                session, raw_tag, user_tag_name,
+                model_id=None, loaded_image_ids=ids,
             )
             session.commit()
+            # _resync_affected_items walks the loaded list once and
+            # syncs/serializes only the changed images, with signals
+            # blocked so the per-item .changed cascade can't fire.
+            affected_ids = {c.image_id for c in summary.changes}
+            if affected_ids:
+                self._resync_affected_items(session, affected_ids)
         finally:
             session.close()
-
-        # Find OTHER loaded items with the same unmatched raw tag.
-        others = [
-            it for it in self.collection.get_all_items_flat()
-            if it is not item and it.has_unmatched_autotag(raw)
-        ]
-        apply_to_others = False
-        if others:
-            reply = QMessageBox.question(
-                self.view, "Apply to other images?",
-                f'{len(others)} other image(s) currently carry "{raw}" as an '
-                f'unmatched autotag. Apply this mapping ("{raw}" → '
-                f'"{chosen}") to all of them now?',
-                QMessageBox.StandardButton.Yes
-                | QMessageBox.StandardButton.No
-                | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Yes,
-            )
-            if reply == QMessageBox.StandardButton.Cancel:
-                return
-            apply_to_others = reply == QMessageBox.StandardButton.Yes
-
-        if apply_to_others:
-            # Promote everywhere via the shared helper.
-            self.promote_raw_across_dataset(raw, chosen)
-        else:
-            # Only the current image. We still go through the helper logic
-            # inline so DB + memory + indicators stay consistent.
-            session = self._open_db_session()
-            try:
-                if session is not None and item.record_id is not None:
-                    image_tag_repo.remove_unmatched(session, item.record_id, raw)
-                    session.commit()
-            finally:
-                if session is not None:
-                    session.close()
-            item.promote_unmatched_to_user_tag(raw, chosen)
-            self.tag_vocab.add_tag(chosen)
-            self._refresh_indicators_for(item)
-            self._render_active_item()
-
-    def on_unmatched_deleted(self, raw: str):
-        if self._primary_index < 0:
-            return
-        item = self.collection.get_item(self._primary_index)
-        if item is None:
-            return
-        item.remove_unmatched_autotag(raw)
-        if item.record_id is not None:
-            session = self._open_db_session()
-            if session is not None:
-                try:
-                    from src.repositories import (
-                        image_tag_repo,
-                        image_unmatched_dismissed_repo,
-                    )
-                    image_tag_repo.remove_unmatched(session, item.record_id, raw)
-                    # Record dismissal so the next tagger run on THIS
-                    # image doesn't reintroduce the same raw. Other images
-                    # carrying the same raw are unaffected.
-                    image_unmatched_dismissed_repo.add(
-                        session, item.record_id, raw,
-                    )
-                    session.commit()
-                finally:
-                    session.close()
-        self._refresh_indicators_for(item)
-        self._render_active_item()
-
-    def on_unmatched_match_suggested(self, raw: str, user_tag_name: str):
-        """Accept a fuzzy suggestion: create user_tag + autotag_mapping
-        (so future tagger runs auto-match), then promote across the
-        loaded dataset just like the existing match flow."""
-        if not raw or not user_tag_name:
-            return
-        session = self._open_db_session()
-        try:
-            if session is not None:
-                from src.repositories import (
-                    autotag_mapping_repo, user_tag_repo,
-                )
-                ut = user_tag_repo.upsert(session, user_tag_name)
-                autotag_mapping_repo.upsert(
-                    session, raw_tag=raw, user_tag=ut, source_model_id=None,
-                )
-                session.commit()
-        finally:
-            if session is not None:
-                session.close()
-        self.promote_raw_across_dataset(raw, user_tag_name)
-        self._invalidate_suggestion_cache()
-
-    def on_unmatched_ignore_requested(self, raw: str):
-        """Globally ignore the raw tag. Adds an autotag_ignore row,
-        wipes every loaded image's instance of this raw, and refreshes
-        indicators."""
-        if not raw:
-            return
-        session = self._open_db_session()
-        try:
-            if session is not None:
-                from src.repositories import (
-                    autotag_ignore_repo, image_tag_repo,
-                )
-                autotag_ignore_repo.add(session, raw)
-                # Bulk remove from every loaded image's persisted
-                # unmatched rows in one statement.
-                record_ids = [
-                    it.record_id
-                    for it in self.collection.get_all_items_flat()
-                    if it.record_id is not None
-                ]
-                if record_ids:
-                    image_tag_repo.remove_unmatched_for_raw_across(
-                        session, record_ids, raw,
-                    )
-                session.commit()
-        finally:
-            if session is not None:
-                session.close()
-        # In-memory: drop from every loaded item.
-        for it in self.collection.get_all_items_flat():
-            if it.has_unmatched_autotag(raw):
-                it.remove_unmatched_autotag(raw)
-                self._refresh_indicators_for(it)
-        self._render_active_item()
-        self._invalidate_suggestion_cache()
-
-    def on_unmatched_accept_for_image(self, raw: str):
-        """Single-key `a` accept: take the selected unmatched raw on the
-        ACTIVE image, normalize it, add to user_tag vocab + this item's
-        user_tags, record per-image dismissal so it doesn't come back on
-        re-tag. No cross-dataset promotion, no autotag_mapping."""
-        if self._primary_index < 0:
-            return
-        item = self.collection.get_item(self._primary_index)
-        if item is None or not item.has_unmatched_autotag(raw):
-            return
-
-        from src.utils import fuzzy_match
-        from src.repositories import (
-            image_tag_repo,
-            image_unmatched_dismissed_repo,
-            user_tag_repo,
-        )
-        canonical = fuzzy_match.normalize(raw)
-        if not canonical:
-            return
-
-        session = self._open_db_session()
-        try:
-            if session is not None:
-                user_tag_repo.upsert(session, canonical)
-                if item.record_id is not None:
-                    image_tag_repo.remove_unmatched(
-                        session, item.record_id, raw,
-                    )
-                    image_unmatched_dismissed_repo.add(
-                        session, item.record_id, raw,
-                    )
-                session.commit()
-        finally:
-            if session is not None:
-                session.close()
-
-        item.remove_unmatched_autotag(raw)
-        item.add_tag(canonical)
-        self.tag_vocab.add_tag(canonical)
-        self._refresh_indicators_for(item)
+        self.tag_vocab.add_tag(user_tag_name)
         self._refresh_completer_from_user_tags()
-        self._render_active_item()
         self._invalidate_suggestion_cache()
+        self._render_active_item()
+        return summary.affected_images
 
     # ------------------------------------------------------------------
     # Fuzzy-suggestion cache (cheap; recomputed lazily)
@@ -2291,30 +3247,96 @@ class ManualCaptionerController:
         self._user_tag_names_cache = list(names)
         return self._user_tag_names_cache
 
+    def _get_ia_tag_names(self) -> list[str]:
+        """Distinct individually-accepted canonical names from
+        `user_tag` (tier='individually_accepted'). Cached alongside the
+        whitelist + manual caches; invalidated together."""
+        if self._ia_tag_names_cache is not None:
+            return self._ia_tag_names_cache
+        session = self._open_db_session()
+        if session is None:
+            return []
+        try:
+            from src.repositories import user_tag_repo
+            names = user_tag_repo.all_names(
+                session, tier="individually_accepted",
+            )
+        finally:
+            session.close()
+        self._ia_tag_names_cache = list(names)
+        return self._ia_tag_names_cache
+
     def _invalidate_suggestion_cache(self):
         self._suggestion_cache.clear()
         self._user_tag_names_cache = None
+        self._manual_tag_names_cache = None
+        self._ia_tag_names_cache = None
+        self._previously_ia_raws_cache = None
+
+    def _get_previously_ia_raws(self) -> set[str]:
+        """Return the set of lowercased `raw_tag` values that have at
+        least one `state='individually_accepted'` row anywhere in the
+        DB. Used by `_render_active_item` to lift previously-accepted
+        unmatched candidates to the top of the unmatched section with
+        a darker red + "(unmatched, previously accepted)" suffix."""
+        if self._previously_ia_raws_cache is not None:
+            return self._previously_ia_raws_cache
+        session = self._open_db_session()
+        if session is None:
+            return set()
+        try:
+            from src.repositories import image_tag_repo
+            raws = image_tag_repo.distinct_previously_ia_raws(session)
+        finally:
+            session.close()
+        self._previously_ia_raws_cache = set(raws)
+        return self._previously_ia_raws_cache
+
+    def _get_manual_tag_names(self) -> list[str]:
+        if self._manual_tag_names_cache is not None:
+            return self._manual_tag_names_cache
+        session = self._open_db_session()
+        if session is None:
+            return []
+        try:
+            from src.repositories import image_tag_repo
+            names = image_tag_repo.distinct_manual_tag_names(session)
+        finally:
+            session.close()
+        self._manual_tag_names_cache = list(names)
+        return self._manual_tag_names_cache
 
     def _refresh_completer_from_user_tags(self):
-        """T3-A: the tag-entry completer suggests from `user_tag` table
-        names only — NOT from raw unmatched autotags that have appeared
-        in loaded datasets. This keeps the autocomplete a tool for picking
-        from the canonical vocabulary, not a noise dispenser."""
-        names = self._get_user_tag_names()
+        """Tag-entry completer = whitelist names ∪ individually-accepted
+        canonical names ∪ distinct manual tag names across the dataset.
+        Raw unmatched autotags are intentionally excluded so the
+        autocomplete stays a pick-from-vocabulary tool, not a noise
+        dispenser. Case-insensitive dedup, with precedence:
+        whitelist > IA > manual (so the stored casing of higher-tier
+        rows wins when names overlap)."""
+        whitelist = self._get_user_tag_names()
+        ia = self._get_ia_tag_names()
+        manual = self._get_manual_tag_names()
+        seen: set[str] = {n.lower() for n in whitelist}
+        combined = list(whitelist)
+        for n in ia:
+            if n.lower() not in seen:
+                combined.append(n)
+                seen.add(n.lower())
+        for m in manual:
+            if m.lower() not in seen:
+                combined.append(m)
+                seen.add(m.lower())
+        combined.sort(key=str.lower)
         try:
-            self.view.caption_pane.set_completer_strings(sorted(names))
+            self.view.caption_pane.set_completer_strings(combined)
         except AttributeError:
             # Older view stub in tests: fall back silently.
             pass
 
     def on_delete_unmatched_for_images(self, indices: list[int]):
         """Right-click → "Delete all unmatched tags" on the thumbnail pane.
-
-        Wipes every unmatched-autotag row (in-memory `CaptionItem` list AND
-        the persisted `image_unmatched_autotag` rows) for every image at
-        the given displayed-pane indices. Updates thumbnail asterisks +
-        subdir highlights + the active item's caption pane in one shot.
-        """
+        Wipes every state='unmatched' row for the targeted images."""
         if not indices:
             return
         displayed = self.collection.get_displayed_items()
@@ -2325,24 +3347,24 @@ class ManualCaptionerController:
         session = self._open_db_session()
         try:
             if session is not None:
-                from src.repositories import image_tag_repo
+                from sqlalchemy import delete as sql_delete
+                from src.db.schema import ImageTag
                 for item in targets:
                     if item.record_id is not None:
-                        image_tag_repo.clear_unmatched_for_image(
-                            session, item.record_id,
+                        session.execute(
+                            sql_delete(ImageTag).where(
+                                ImageTag.image_id == item.record_id,
+                                ImageTag.state == "unmatched",
+                            )
                         )
                 session.commit()
+                for item in targets:
+                    if item.record_id is not None:
+                        item.sync_from_db(session)
         finally:
             if session is not None:
                 session.close()
 
-        for item in targets:
-            # Clear the in-memory list. (Does NOT touch the .txt — unmatched
-            # are never written to disk.)
-            item.set_unmatched_autotags([])
-
-        # Refresh indicators for every affected thumbnail row, then re-
-        # render the active item so the caption pane drops the red rows.
         for item in targets:
             self._refresh_indicators_for(item)
         self._render_active_item()

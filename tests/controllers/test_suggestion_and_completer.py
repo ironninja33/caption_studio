@@ -73,16 +73,35 @@ def test_lookup_suggestion_returns_none_below_threshold(controller):
 
 
 def test_completer_source_excludes_raw_unmatched(controller):
-    # The completer model after a directory load should be empty (no
-    # user_tag rows yet) — *not* populated from the raw tag in img.txt.
+    """The completer pulls from `user_tag` (whitelist) ∪ distinct manual
+    tag rows. Raw unmatched autotag candidates must NOT leak in — they
+    would turn the completer into a noise dispenser. (Manual tags from
+    the fixture's seed `img.txt` legitimately appear — see the matching
+    assertion below.)"""
+    from src.db.engine import get_session_factory
+    from src.repositories import image_tag_repo
+    from src.repositories.image_tag_repo import STATE_UNMATCHED
+    # Seed an unmatched autotag candidate.
+    s = get_session_factory()()
+    cm = controller.collection
+    item = cm.get_item(0)
+    image_tag_repo.set_state(s, item.record_id, "noisy_autotag_raw",
+                             STATE_UNMATCHED, raw_tag="noisy_autotag_raw")
+    s.commit()
+    s.close()
+    controller._invalidate_suggestion_cache()
+    controller._refresh_completer_from_user_tags()
+
     completer = controller.view.caption_pane._completer
     model = completer.model()
-    if model is None:
-        # Some QCompleter implementations: empty model means stringList()
-        # of [] or None. Treat that as "no suggestions" — pass.
+    if model is None or not hasattr(model, "stringList"):
         return
-    if hasattr(model, "stringList"):
-        assert model.stringList() == []
+    names = model.stringList()
+    # The unmatched raw tag must NOT have made it into the completer.
+    assert "noisy_autotag_raw" not in names
+    # The manual seed tag from the fixture's img.txt IS expected to be
+    # there now — the autocomplete is meant to suggest manual tags too.
+    assert "seed" in names
 
 
 def test_completer_refreshes_when_user_tag_added(controller):

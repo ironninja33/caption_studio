@@ -28,8 +28,19 @@ class AppSettings:
         "highlight_unknown_user_tags": False,
         "unmatched_highlight_color": "#B71C1C",
         "captioned_highlight_color": "#2E7D32",
+        "passthrough_block_color": "#F57C00",
+        "individually_accepted_color": "#2196F3",
         "user_tag_onboarding_dismissed": False,
+        # Q7 (tag state refactor) — remembers the user's last choice in
+        # the per-image default-state dialog on Open / Refresh. One of:
+        # 'manual' (default) | 'whitelist' | 'unmatched'.
+        "last_default_new_tag_state": "manual",
         "last_root_directory": None,
+        # Manual captioner session state — restored on next launch so the
+        # user picks up where they left off (subdir selection + active
+        # thumbnail). Search state is intentionally not persisted.
+        "last_manual_selected_subdirs": [],         # list[str] canonical names
+        "last_manual_active_image": None,           # "subdir/filename.ext"
         "last_output_directory": None,
         "last_manual_gemini_model": None,
         "last_manual_gemini_prompt": None,
@@ -188,6 +199,28 @@ class AppSettings:
         self._data["last_root_directory"] = value
 
     @property
+    def last_manual_selected_subdirs(self) -> list[str]:
+        return list(self._data.get(
+            "last_manual_selected_subdirs",
+            self.DEFAULTS["last_manual_selected_subdirs"],
+        ))
+
+    @last_manual_selected_subdirs.setter
+    def last_manual_selected_subdirs(self, value):
+        self._data["last_manual_selected_subdirs"] = list(value or [])
+
+    @property
+    def last_manual_active_image(self) -> str | None:
+        return self._data.get(
+            "last_manual_active_image",
+            self.DEFAULTS["last_manual_active_image"],
+        )
+
+    @last_manual_active_image.setter
+    def last_manual_active_image(self, value: str | None):
+        self._data["last_manual_active_image"] = value
+
+    @property
     def last_output_directory(self) -> str | None:
         return self._data.get("last_output_directory", self.DEFAULTS["last_output_directory"])
 
@@ -273,6 +306,41 @@ class AppSettings:
     @captioned_highlight_color.setter
     def captioned_highlight_color(self, value: str):
         self._data["captioned_highlight_color"] = value
+
+    @property
+    def passthrough_block_color(self) -> str:
+        return self._data.get(
+            "passthrough_block_color",
+            self.DEFAULTS["passthrough_block_color"],
+        )
+
+    @passthrough_block_color.setter
+    def passthrough_block_color(self, value: str):
+        self._data["passthrough_block_color"] = value
+
+    @property
+    def individually_accepted_color(self) -> str:
+        return self._data.get(
+            "individually_accepted_color",
+            self.DEFAULTS["individually_accepted_color"],
+        )
+
+    @individually_accepted_color.setter
+    def individually_accepted_color(self, value: str):
+        self._data["individually_accepted_color"] = value
+
+    @property
+    def last_default_new_tag_state(self) -> str:
+        return self._data.get(
+            "last_default_new_tag_state",
+            self.DEFAULTS["last_default_new_tag_state"],
+        )
+
+    @last_default_new_tag_state.setter
+    def last_default_new_tag_state(self, value: str):
+        if value not in ("manual", "whitelist", "unmatched"):
+            raise ValueError(f"invalid tag state: {value}")
+        self._data["last_default_new_tag_state"] = value
 
     @property
     def user_tag_onboarding_dismissed(self) -> bool:

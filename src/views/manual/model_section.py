@@ -111,6 +111,10 @@ class ModelSection(QFrame):
 
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: gray;")
+        self.status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
         if kind == "tagger":

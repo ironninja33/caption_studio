@@ -1,9 +1,10 @@
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QLineEdit, QCheckBox, QPushButton, QLabel,
+    QToolButton, QMenu,
 )
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QPixmap, QResizeEvent
+from PyQt6.QtCore import Qt, pyqtSignal, QSettings
+from PyQt6.QtGui import QAction, QPixmap, QResizeEvent
 
 from .subdirectory_pane import SubdirectoryPane
 from .thumbnail_pane import ThumbnailPane
@@ -39,11 +40,15 @@ class ScalableImageLabel(QLabel):
 
 
 class ManualCaptionerView(QWidget):
-    search_signal = pyqtSignal(str, bool)
+    # pattern, restrict, search_writeable, search_non_writeable, search_captions
+    search_signal = pyqtSignal(str, bool, bool, bool, bool)
     reset_search_signal = pyqtSignal()
 
     def __init__(self):
         super().__init__()
+        self._search_settings = QSettings(
+            "ImagePreprocessing", "ManualCaptionerSearch",
+        )
         self._init_ui()
 
     def _init_ui(self):
@@ -59,6 +64,39 @@ class ManualCaptionerView(QWidget):
 
         self.restrict_checkbox = QCheckBox("Restrict to subdirectory")
         search_layout.addWidget(self.restrict_checkbox)
+
+        # Scope dropdown — narrows which name groups the regex matches
+        # against. All-on by default; the dropdown sits next to the
+        # restrict checkbox.
+        self.scope_button = QToolButton()
+        self.scope_button.setText("Scope ▾")
+        self.scope_button.setPopupMode(
+            QToolButton.ToolButtonPopupMode.InstantPopup
+        )
+        self.scope_button.setToolTip(
+            "Restrict the search haystack to specific name groups."
+        )
+        scope_menu = QMenu(self.scope_button)
+        self.act_scope_writeable = QAction(
+            "Manual / whitelist / accepted tags", self, checkable=True,
+        )
+        self.act_scope_non_writeable = QAction(
+            "Blocked / unmatched tags", self, checkable=True,
+        )
+        self.act_scope_captions = QAction("Captions", self, checkable=True)
+        for act, key in (
+            (self.act_scope_writeable,     "search_scope_writeable"),
+            (self.act_scope_non_writeable, "search_scope_non_writeable"),
+            (self.act_scope_captions,      "search_scope_captions"),
+        ):
+            act.setChecked(self._search_settings.value(key, True, type=bool))
+            act.toggled.connect(
+                lambda checked, k=key:
+                    self._search_settings.setValue(k, checked)
+            )
+            scope_menu.addAction(act)
+        self.scope_button.setMenu(scope_menu)
+        search_layout.addWidget(self.scope_button)
 
         self.search_button = QPushButton("Search")
         self.search_button.clicked.connect(self._on_search)
@@ -100,7 +138,12 @@ class ManualCaptionerView(QWidget):
     def _on_search(self):
         pattern = self.search_bar.text()
         restrict = self.restrict_checkbox.isChecked()
-        self.search_signal.emit(pattern, restrict)
+        self.search_signal.emit(
+            pattern, restrict,
+            self.act_scope_writeable.isChecked(),
+            self.act_scope_non_writeable.isChecked(),
+            self.act_scope_captions.isChecked(),
+        )
 
     def _on_reset(self):
         self.search_bar.clear()

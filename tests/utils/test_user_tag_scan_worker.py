@@ -7,8 +7,10 @@ from src.utils.user_tag_scan_worker import _extract_tags
 
 
 def test_extract_tags_pure_tag_list():
-    assert _extract_tags("a, b, c") == ["a", "b"]  # last token = caption
-    # No captionable hint and lowercase-only triggers all-tags fallback.
+    # All lowercase, no sentence-end punctuation → every token is a tag.
+    # (The previous behavior treated the last token as a caption — see
+    # the parse_caption_text refactor that fixed that misclassification.)
+    assert _extract_tags("a, b, c") == ["a", "b", "c"]
     assert _extract_tags("only_one_tag") == ["only_one_tag"]
 
 

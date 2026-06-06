@@ -55,6 +55,16 @@ class GeminiService:
         ext = image_path.suffix.lower()
         mime_type = self.MIME_TYPES.get(ext, 'image/jpeg')
 
+        # Normalize the display-name decorations that combo boxes attach
+        # (notably the leading "★ " for user-added "extras") and then add
+        # the canonical "models/" prefix the SDK requires — without it
+        # `generate_content` returns 400 INVALID_ARGUMENT.
+        model_name = model_name.strip()
+        if model_name.startswith("★ "):
+            model_name = model_name[2:].lstrip()
+        if not model_name.startswith("models/"):
+            model_name = f"models/{model_name}"
+
         response = self.client.models.generate_content(
             model=model_name,
             contents=[

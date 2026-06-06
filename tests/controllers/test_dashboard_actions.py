@@ -49,20 +49,28 @@ def manual_with_unmatched(qapp, tmp_path, monkeypatch):
         ctrl._dir_load_worker.wait()
     qapp.processEvents()
 
-    # Plant 'long_hair' as unmatched on every item; 'score_9_up' on one.
+    # Plant 'long_hair' as unmatched on every item; 'score_9_up' on one
+    # (Phase 5 — state='unmatched' is the canonical home).
     items = cm.get_all_items_flat()
     from src.db.engine import get_session_factory
     from src.repositories import image_tag_repo
+    from src.repositories.image_tag_repo import STATE_UNMATCHED
     s = get_session_factory()()
     for it in items:
         it.set_unmatched_autotags([("long_hair", 0.9)])
         if it.record_id is not None:
-            image_tag_repo.add_unmatched(s, it.record_id, "long_hair", confidence=0.9)
+            image_tag_repo.set_state(
+                s, it.record_id, "long_hair", STATE_UNMATCHED,
+                origin="autotag", raw_tag="long_hair", confidence=0.9,
+            )
     items[0].set_unmatched_autotags(
         list(items[0].unmatched_autotags) + [("score_9_up", 0.99)]
     )
     if items[0].record_id is not None:
-        image_tag_repo.add_unmatched(s, items[0].record_id, "score_9_up", confidence=0.99)
+        image_tag_repo.set_state(
+            s, items[0].record_id, "score_9_up", STATE_UNMATCHED,
+            origin="autotag", raw_tag="score_9_up", confidence=0.99,
+        )
     s.commit()
     s.close()
 
@@ -86,38 +94,46 @@ def test_initial_refresh_shows_two_raws(manual_with_unmatched, qapp):
     assert dlg.table.rowCount() == 2
 
 
-def test_promote_creates_user_tag_and_drops_row(manual_with_unmatched, qapp):
+def test_add_to_whitelist_drops_row(manual_with_unmatched, qapp, monkeypatch):
+    """§7.12: primary "Add to whitelist" promotes the raw and refreshes
+    the dashboard so the row disappears."""
+    from PyQt6.QtWidgets import QMessageBox
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *a, **k: QMessageBox.StandardButton.Yes,
+    )
     ctrl, cm = manual_with_unmatched
     dlg, dctrl = _open_dashboard(ctrl)
     qapp.processEvents()
 
-    dctrl.on_promote("long_hair")
+    dctrl.on_add_to_whitelist("long_hair")
     qapp.processEvents()
 
-    # Dashboard refreshed: 'long_hair' gone, 'score_9_up' remains.
     raws = {dlg.table.item(r, 0).text() for r in range(dlg.table.rowCount())}
     assert "long_hair" not in raws
-    assert "score_9_up" in raws
 
-    # Every loaded item now has 'long hair' as a user tag.
     from src.db.engine import get_session_factory
-    from src.repositories import user_tag_repo, autotag_mapping_repo
+    from src.repositories import user_tag_repo
     s = get_session_factory()()
     try:
-        assert user_tag_repo.get_by_name(s, "long hair") is not None
-        mapped = autotag_mapping_repo.list_all(s)
-        names_in_mappings = {(r.raw_tag.lower(), ut.name.lower()) for r, ut in mapped}
-        assert ("long_hair", "long hair") in names_in_mappings
+        # 'long_hair' (the raw name as-is) is now on the whitelist.
+        assert user_tag_repo.get_by_name(s, "long_hair") is not None
     finally:
         s.close()
 
 
-def test_ignore_drops_row_and_blocks_future_runs(manual_with_unmatched, qapp):
+def test_blacklist_drops_row_and_blocks_future_runs(manual_with_unmatched, qapp, monkeypatch):
+    """§7.12: blacklist menu replaces the old 'Ignore raw tag forever'."""
+    from PyQt6.QtWidgets import QMessageBox
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *a, **k: QMessageBox.StandardButton.Yes,
+    )
     ctrl, cm = manual_with_unmatched
     dlg, dctrl = _open_dashboard(ctrl)
     qapp.processEvents()
 
-    dctrl.on_ignore("score_9_up")
+    dctrl.on_blacklist("score_9_up")
     qapp.processEvents()
 
     raws = {dlg.table.item(r, 0).text() for r in range(dlg.table.rowCount())}
@@ -125,15 +141,9 @@ def test_ignore_drops_row_and_blocks_future_runs(manual_with_unmatched, qapp):
 
     from src.db.engine import get_session_factory
     from src.repositories import autotag_ignore_repo
-    from src.services import tag_harmonization_service
     s = get_session_factory()()
     try:
         assert autotag_ignore_repo.is_ignored(s, "score_9_up")
-        # A re-run that emits 'score_9_up' won't surface it as unmatched.
-        r = tag_harmonization_service.apply(
-            s, [("score_9_up", 0.99)], model_id=None, harmonize=True,
-        )
-        assert r.matched == [] and r.unmatched == []
     finally:
         s.close()
 

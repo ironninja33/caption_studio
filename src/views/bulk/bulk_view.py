@@ -10,12 +10,39 @@ from PyQt6.QtCore import Qt, pyqtSignal, QSettings
 from PyQt6.QtGui import QBrush, QColor
 
 
+# Item-data role: the canonical subdir name. Display text is `"name  (N)"`
+# once counts are pushed via set_subdir_counts; the bare name lives here so
+# selection / captioned-highlight lookups don't have to parse counts back out.
+ROLE_SUBDIR_NAME = Qt.ItemDataRole.UserRole + 1
+
+
+def _display(
+    name: str,
+    count: int | None,
+    *,
+    visible_count: int | None = None,
+    chip: object | None = None,
+) -> str:
+    """`name`, `name  (N)`, `name  (visible / total)`, optionally with
+    `  [MAC]` appended. Empty subdirs (count == 0) get no chip."""
+    if count is None:
+        return name
+    if visible_count is not None and visible_count != count:
+        body = f"{name}  ({visible_count} / {count})"
+    else:
+        body = f"{name}  ({count})"
+    if chip is not None and count > 0:
+        body = f"{body}  {chip}"
+    return body
+
+
 class BulkCaptionerView(QWidget):
     run_signal = pyqtSignal()
     stop_signal = pyqtSignal()
     resume_selected = pyqtSignal(str)
     resume_cleared = pyqtSignal()
     output_selected = pyqtSignal(str)
+    uncaptioned_filter_toggled = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
@@ -70,6 +97,17 @@ class BulkCaptionerView(QWidget):
         self.fallback_only_chk = QCheckBox("Only caption images with fallback captions")
         self.fallback_only_chk.setChecked(False)
         settings_row.addWidget(self.fallback_only_chk)
+        self.only_uncaptioned_chk = QCheckBox("Only caption uncaptioned images")
+        self.only_uncaptioned_chk.setChecked(
+            self.settings.value("only_uncaptioned", False, type=bool)
+        )
+        self.only_uncaptioned_chk.toggled.connect(
+            lambda c: self.settings.setValue("only_uncaptioned", c)
+        )
+        self.only_uncaptioned_chk.toggled.connect(
+            self.uncaptioned_filter_toggled.emit
+        )
+        settings_row.addWidget(self.only_uncaptioned_chk)
         settings_row.addStretch()
         config_layout.addLayout(settings_row)
 
@@ -191,6 +229,8 @@ class BulkCaptionerView(QWidget):
             self.dir_list.setEnabled(False)
             self.fallback_only_chk.setChecked(False)
             self.fallback_only_chk.setEnabled(False)
+            self.only_uncaptioned_chk.setChecked(False)
+            self.only_uncaptioned_chk.setEnabled(False)
             self.resume_selected.emit(path)
 
     def _clear_resume(self):
@@ -199,6 +239,7 @@ class BulkCaptionerView(QWidget):
         self.resume_clear_btn.setEnabled(False)
         self.dir_list.setEnabled(True)
         self.fallback_only_chk.setEnabled(True)
+        self.only_uncaptioned_chk.setEnabled(True)
         self.resume_cleared.emit()
 
     # -- Prompt state persistence --
@@ -257,8 +298,79 @@ class BulkCaptionerView(QWidget):
     # -- Public API --
     def set_subdirectories(self, names: list[str]):
         self.dir_list.clear()
-        self.dir_list.addItems(names)
+        self._counts: dict[str, int] = getattr(self, "_counts", {})
+        self._visible_counts: dict[str, int] = getattr(self, "_visible_counts", {})
+        self._chips: dict[str, object | None] = getattr(self, "_chips", {})
+        self._chip_tooltips: dict[str, str] = getattr(self, "_chip_tooltips", {})
+        for name in names:
+            item = QListWidgetItem(name)
+            item.setData(ROLE_SUBDIR_NAME, name)
+            self.dir_list.addItem(item)
+        self._reapply_display()
         self._apply_captioned_highlight()
+
+    def set_subdir_counts(
+        self,
+        counts: dict[str, int],
+        *,
+        visible_counts: dict[str, int] | None = None,
+    ):
+        """Push image counts; each row's display text becomes `"name  (N)"`,
+        or `"name  (visible / total)"` when `visible_counts` is supplied
+        and differs (used by the "Only caption uncaptioned images"
+        filter). Subdirs missing from `counts` show `(0)`. Full text is
+        mirrored to the per-item tooltip so elided rows are readable
+        on hover."""
+        self._counts = dict(counts or {})
+        self._visible_counts = dict(visible_counts or {})
+        self._reapply_display()
+
+    def set_subdir_chips(
+        self,
+        chips: dict[str, object | None],
+        *,
+        tooltips: dict[str, str] | None = None,
+    ):
+        """Push per-subdir aggregate `[MAC]` chips. Pass `None` (or
+        omit) to drop the chip from a row — used for empty subdirs.
+        `tooltips` is the human-readable form from
+        `state_chip.chip_tooltip(...)` and is appended below the
+        display text in the tooltip."""
+        self._chips = dict(chips or {})
+        self._chip_tooltips = dict(tooltips or {})
+        self._reapply_display()
+
+    def _reapply_display(self):
+        counts    = getattr(self, "_counts", {})
+        visibles  = getattr(self, "_visible_counts", {})
+        chips     = getattr(self, "_chips", {})
+        chip_tips = getattr(self, "_chip_tooltips", {})
+        # Show `(0)` when a subdir is missing from `counts` but counts
+        # have been pushed at all — same convention as the manual pane.
+        # Before counts are pushed (initial `set_subdirectories`), render
+        # the bare name.
+        default = 0 if counts else None
+        for i in range(self.dir_list.count()):
+            item = self.dir_list.item(i)
+            if item is None:
+                continue
+            name = self._name_of(item)
+            count = counts.get(name, default)
+            vis   = visibles.get(name)
+            chip  = chips.get(name)
+            text = _display(name, count, visible_count=vis, chip=chip)
+            item.setText(text)
+            tip = text
+            if chip is not None and name in chip_tips:
+                tip = f"{text}\n{chip_tips[name]}"
+            item.setToolTip(tip)
+
+    def _name_of(self, item: QListWidgetItem) -> str:
+        """Return the canonical subdir name for a row, falling back to
+        the raw text for rows added before set_subdirectories was
+        updated to populate the role."""
+        name = item.data(ROLE_SUBDIR_NAME)
+        return name if isinstance(name, str) else item.text()
 
     def set_captioned_subdirs(self, names):
         """Mark these subdir names (all-captioned) with the captioned color."""
@@ -282,7 +394,7 @@ class BulkCaptionerView(QWidget):
             item = self.dir_list.item(i)
             if item is None:
                 continue
-            if item.text() in self._captioned_subdirs:
+            if self._name_of(item) in self._captioned_subdirs:
                 item.setForeground(brush)
             else:
                 item.setData(Qt.ItemDataRole.ForegroundRole, None)
@@ -337,7 +449,7 @@ class BulkCaptionerView(QWidget):
             self.progress.setRange(0, 0)
 
     def get_selected_subdirectories(self) -> list[str]:
-        return [item.text() for item in self.dir_list.selectedItems()]
+        return [self._name_of(item) for item in self.dir_list.selectedItems()]
 
     def get_selected_model(self) -> str:
         return self.model_combo.currentText()
@@ -365,6 +477,9 @@ class BulkCaptionerView(QWidget):
 
     def is_fallback_only(self) -> bool:
         return self.fallback_only_chk.isChecked()
+
+    def is_only_uncaptioned(self) -> bool:
+        return self.only_uncaptioned_chk.isChecked()
 
     def set_running(self, running: bool):
         self.run_btn.setEnabled(not running)

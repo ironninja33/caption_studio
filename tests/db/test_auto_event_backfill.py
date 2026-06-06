@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from src.db.bootstrap import init_schema
 from src.db.schema import (
-    Base, ImageRecord, ImageTag, ImageUnmatchedAutotag,
+    Base, ImageRecord, ImageTag,
     ImageCaptionCurrent, ImageProcessingState,
 )
 
@@ -54,16 +54,19 @@ def test_autotagged_at_backfilled_from_image_tag(qapp):
     s.close()
 
 
-def test_autotagged_at_backfilled_from_unmatched(qapp):
+def test_autotagged_at_backfilled_from_unmatched_state(qapp):
+    """Phase 5 — autotagged_at backfill uses image_tag.state='unmatched'
+    (the legacy image_unmatched_autotag table is gone)."""
     engine = _engine_with_fk()
     Base.metadata.create_all(engine)
     s = _session(engine)
     rec = ImageRecord(image_hash="h1", last_path="/x.jpg")
     s.add(rec)
     s.flush()
-    s.add(ImageUnmatchedAutotag(
-        image_id=rec.id, raw_tag="long_hair",
-        created_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+    s.add(ImageTag(
+        image_id=rec.id, tag_text="long_hair", position=1000,
+        origin="autotag", state="unmatched", raw_tag="long_hair",
+        confidence=0.7,
     ))
     s.commit()
     s.close()

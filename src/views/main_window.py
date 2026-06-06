@@ -15,6 +15,12 @@ class MainWindow(QMainWindow):
     fix_formats_signal = pyqtSignal()
     unmatched_dashboard_signal = pyqtSignal()
     reset_reviews_signal = pyqtSignal()
+    ingest_dataset_signal = pyqtSignal()
+    # View-menu filter for the manual thumbnail list. Payload is
+    # `(show_manually_tagged, show_autotagged, show_captioned)` — True
+    # for "show images with this attribute", False for "hide them".
+    # All-True is the default (no filtering).
+    view_filter_changed = pyqtSignal(bool, bool, bool)
 
     def __init__(self):
         super().__init__()
@@ -47,6 +53,15 @@ class MainWindow(QMainWindow):
         upload_hf_action = QAction("Upload to HuggingFace...", self)
         upload_hf_action.triggered.connect(self.upload_hf_signal.emit)
         file_menu.addAction(upload_hf_action)
+
+        ingest_action = QAction("Ingest existing dataset…", self)
+        ingest_action.setToolTip(
+            "Bulk-seed the whitelist by walking a known-good directory's "
+            ".txt files and adding every tag name to the whitelist. Does "
+            "not modify the active dataset's per-image tag state."
+        )
+        ingest_action.triggered.connect(self.ingest_dataset_signal.emit)
+        file_menu.addAction(ingest_action)
 
         file_menu.addSeparator()
 
@@ -112,6 +127,57 @@ class MainWindow(QMainWindow):
         settings_action.triggered.connect(self.open_settings_signal.emit)
         file_menu.addAction(settings_action)
 
+        # View menu — manual-tab only. Three checkable filters that
+        # narrow the thumbnail list. All checked by default = show
+        # everything. State persists via the existing QSettings the
+        # rest of the window already uses.
+        self._view_qsettings = QSettings("ImagePreprocessing", "MainWindow")
+        self.view_menu = menu_bar.addMenu("View")
+
+        self.act_show_manual = QAction("Manually tagged", self, checkable=True)
+        self.act_show_auto   = QAction("Autotagged",      self, checkable=True)
+        self.act_show_capt   = QAction("Captioned",       self, checkable=True)
+        for act, key in (
+            (self.act_show_manual, "view_filter_M"),
+            (self.act_show_auto,   "view_filter_A"),
+            (self.act_show_capt,   "view_filter_C"),
+        ):
+            act.setChecked(self._view_qsettings.value(key, True, type=bool))
+            act.toggled.connect(
+                lambda checked, k=key:
+                    self._view_qsettings.setValue(k, checked)
+            )
+            act.toggled.connect(lambda *_: self._emit_view_filter())
+            self.view_menu.addAction(act)
+
+        self.view_menu.addSeparator()
+        self.act_reset_view = QAction("Reset filters", self)
+        self.act_reset_view.triggered.connect(self._reset_view_filters)
+        self.view_menu.addAction(self.act_reset_view)
+
+    def _emit_view_filter(self):
+        self.view_filter_changed.emit(
+            self.act_show_manual.isChecked(),
+            self.act_show_auto.isChecked(),
+            self.act_show_capt.isChecked(),
+        )
+
+    def _reset_view_filters(self):
+        """Restore default = everything visible."""
+        # Block toggle signals while flipping each so we emit one
+        # consolidated filter change at the end instead of three.
+        for act in (self.act_show_manual, self.act_show_auto, self.act_show_capt):
+            act.blockSignals(True)
+            act.setChecked(True)
+            self._view_qsettings.setValue(
+                {"Manually tagged": "view_filter_M",
+                 "Autotagged":      "view_filter_A",
+                 "Captioned":       "view_filter_C"}[act.text()],
+                True,
+            )
+            act.blockSignals(False)
+        self._emit_view_filter()
+
     def _init_tabs(self):
         self.tab_widget = QTabWidget()
         self.setCentralWidget(self.tab_widget)
@@ -128,13 +194,16 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int):
         """Show autotag-select menu items only on the Manual tab; show
         'Select uncaptioned' only on the Bulk tab. The actions are owned by
-        the main window — toggled, not duplicated."""
+        the main window — toggled, not duplicated. The whole View menu is
+        manual-only."""
         is_manual = index == self.tab_widget.indexOf(self.manual_view)
         self.action_select_untagged.setVisible(is_manual)
         self.action_select_untagged_current.setVisible(is_manual)
         self.action_unmatched_dashboard.setVisible(is_manual)
         self.action_reset_reviews.setVisible(is_manual)
         self.action_select_uncaptioned.setVisible(not is_manual)
+        if hasattr(self, "view_menu"):
+            self.view_menu.menuAction().setVisible(is_manual)
 
     def set_manual_view(self, widget):
         index = self.tab_widget.indexOf(self.manual_view)
